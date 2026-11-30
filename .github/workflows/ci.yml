@@ -18,4 +18,53 @@ jobs:
           python-version: "3.x"
       - run: python3 -m py_compile bin/hotscribe-stream
       - run: python3 -m unittest discover -s tests -v
-      - run: shellcheck bin/hotscribe bin/hotscribe-server bin/g4-dictate install.sh
+      - run: shellcheck bin/hotscribe bin/hotscribe-server bin/g4-dictate install.sh packaging/build-release.sh
+
+  # The same build the release job runs, so a broken tarball can't ship
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: packaging/build-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/
+
+  # Builds the Arch package from that tarball with makepkg, checksum included
+  pkgbuild:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - run: pacman -Syu --noconfirm --needed git python
+      - uses: actions/checkout@v4
+      - name: Build the release files
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          packaging/build-release.sh
+      - name: makepkg
+        run: |
+          useradd -m builder
+          mkdir /tmp/pkg
+          cp dist/PKGBUILD dist/hotscribe-v*-linux.tar.gz /tmp/pkg/
+          chown -R builder /tmp/pkg
+          cd /tmp/pkg
+          su builder -c 'makepkg --nodeps --noconfirm'
+      - name: Check the package
+        run: |
+          cd /tmp/pkg
+          pkg=$(ls hotscribe-[0-9]*.pkg.tar.zst)
+          bsdtar -tvf "$pkg"
+          for f in usr/share/hotscribe/install.sh usr/share/hotscribe/bin/hotscribe usr/share/hotscribe/bin/hotscribe-stream \
+                   usr/share/hotscribe/bin/hotscribe-server usr/share/hotscribe/bin/g4-dictate; do
+            bsdtar -tvf "$pkg" "$f" | grep -q '^-rwxr-xr-x' || { echo "$f missing or not executable"; exit 1; }
+          done
+          for f in usr/share/hotscribe/systemd/hotscribe.service usr/share/hotscribe/systemd/hotscribe-server.service \
+                   usr/share/licenses/hotscribe/LICENSE usr/share/doc/hotscribe/README.md; do
+            bsdtar -tf "$pkg" "$f" >/dev/null || { echo "$f missing"; exit 1; }
+          done
+          bsdtar -tvf "$pkg" usr/bin/hotscribe-install | grep -q -- '-> /usr/share/hotscribe/install.sh'
+          if bsdtar -tvf "$pkg" | grep -v '^[^ ]* *[0-9]* root *root'; then echo "files not owned by root"; exit 1; fi
+          pacman -U --noconfirm "$pkg"
+          su builder -c 'hotscribe-install --help' >/dev/null
+          su builder -c 'hotscribe-install --print-gkeybind' | grep -q 'runuser -u builder'
