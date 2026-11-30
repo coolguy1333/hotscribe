@@ -58,7 +58,7 @@ Debian 12 and Ubuntu 22.04 ship ydotool 0.1.x. If typing doesn't work with it, u
 ## Install
 
 ```sh
-git clone https://github.com/coolguy1333/g4-dictate hotscribe
+git clone https://github.com/coolguy1333/hotscribe hotscribe
 cd hotscribe
 ./install.sh            # Vulkan (default)
 ./install.sh --cpu      # or: CPU only
@@ -78,7 +78,7 @@ Keep the cloned directory: the links point into it. Then set up a hotkey.
 
 ### From a release download
 
-Each [release](https://github.com/coolguy1333/g4-dictate/releases) has `hotscribe-vX.Y.Z-linux.tar.gz` and a
+Each [release](https://github.com/coolguy1333/hotscribe/releases) has `hotscribe-vX.Y.Z-linux.tar.gz` and a
 `SHA256SUMS` file. Download both, then:
 
 ```sh
