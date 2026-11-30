@@ -4,7 +4,7 @@
 # After installing, run `hotscribe-install` as your user (it builds whisper.cpp,
 # downloads the model and sets up the systemd user units).
 pkgname=hotscribe
-pkgver=1.2.0 # x-release-please-version
+pkgver=1.2.1 # x-release-please-version
 pkgrel=1
 pkgdesc='Local dictation for Linux: hold a hotkey, talk, and whisper.cpp types it'
 arch=('any')
