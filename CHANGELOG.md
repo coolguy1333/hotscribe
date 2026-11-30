@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.2](https://github.com/coolguy1333/hotscribe/compare/v1.2.1...v1.2.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* mute apps that target the mic but fell back to another source ([164165b](https://github.com/coolguy1333/hotscribe/commit/164165be89f8e684b1319bf0f60cddf8f78bd3e9))
+* mute apps that target the mic but fell back to another source ([8d16020](https://github.com/coolguy1333/hotscribe/commit/8d16020128fc1eaf200e73a62180ba2b9b93c031))
+
 ## [1.2.1](https://github.com/coolguy1333/hotscribe/compare/v1.2.0...v1.2.1) (2026-11-30)
 
 
