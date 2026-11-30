@@ -168,6 +168,47 @@ class MicTests(unittest.TestCase):
             self.assertIsNone(g4.mic_source("Nope"))
 
 
+class MuteTests(unittest.TestCase):
+    SRC = "amx_mic_049a90"
+
+    def out(self, idx, source, node, target=None, mute=False):
+        props = {"node.name": node, "application.name": node}
+        if target is not None:
+            props["target.object"] = target
+        return {"index": idx, "source": source, "mute": mute, "properties": props}
+
+    def run_mute(self, outputs):
+        def fake_json(*args):
+            if args == ("list", "sources"):
+                return [{"index": 10, "name": self.SRC}, {"index": 20, "name": "alsa_input.raw"}]
+            return outputs
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(g4, "MUTED_FILE", os.path.join(d, "muted.json")), \
+                mock.patch.object(g4, "pactl_json", fake_json), \
+                mock.patch.object(g4, "log"), \
+                mock.patch.object(g4.subprocess, "run") as run:
+            g4.mute_others(self.SRC)
+            with open(g4.MUTED_FILE) as f:
+                saved = json.load(f)
+        muted = [int(c.args[0][2]) for c in run.call_args_list]
+        self.assertEqual(sorted(muted), saved)
+        return muted
+
+    def test_mutes_apps_on_the_mic_but_not_ours_or_others(self):
+        muted = self.run_mute([self.out(1, 10, "vesktop"), self.out(2, 10, g4.OWN_NODE),
+                               self.out(3, 20, "obs"), self.out(4, 10, "already", mute=True)])
+        self.assertEqual(muted, [1])
+
+    def test_mutes_app_that_targets_the_mic_but_fell_back_elsewhere(self):
+        # Discord after the mixer restarted: wants amx_mic_*, actually on the raw mic
+        muted = self.run_mute([self.out(1, 20, "vesktop", target=self.SRC),
+                               self.out(2, 20, "other", target="alsa_input.raw")])
+        self.assertEqual(muted, [1])
+
+    def test_target_by_serial_counts(self):
+        self.assertEqual(self.run_mute([self.out(1, 20, "vesktop", target="10")]), [1])
+
+
 class TypeCommandTests(unittest.TestCase):
     def typed(self, env, words, any_typed=False):
         d = g4.Dictation()
