@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# G4 push-to-talk dictation (called by gkeybind on press/release).
+# g4-stream.service requires whisper-server.service, which has
+# StopWhenUnneeded=yes, so the model always exits when dictation ends.
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+case "${1:-}" in
+  start) exec systemctl --user start --no-block g4-stream.service ;;
+  stop)  exec systemctl --user stop  --no-block g4-stream.service ;;
+  *) echo "usage: $0 start|stop" >&2; exit 2 ;;
+esac
