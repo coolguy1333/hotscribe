@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# hotscribe: start, stop or toggle dictation. Your hotkey calls this.
+#   start / stop  push-to-talk: run start on key press and stop on key release
+#   toggle        press-only hotkeys: one press starts, the next press stops
+# hotscribe.service requires hotscribe-server.service, which has
+# StopWhenUnneeded=yes, so the model always exits when dictation ends.
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+unit=hotscribe.service
+case "${1:-}" in
+  start) exec systemctl --user start --no-block "$unit" ;;
+  stop)  exec systemctl --user stop  --no-block "$unit" ;;
+  toggle)
+    state=$(systemctl --user show -p ActiveState --value "$unit")
+    case $state in
+      active|activating|reloading) exec systemctl --user stop --no-block "$unit" ;;
+      # Already typing its last words; a quick second press must not restart it
+      deactivating) exit 0 ;;
+      *) exec systemctl --user start --no-block "$unit" ;;
+    esac ;;
+  *) echo "usage: $(basename "$0") start|stop|toggle" >&2; exit 2 ;;
+esac

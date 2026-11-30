@@ -1,0 +1,11 @@
+[Unit]
+Description=whisper.cpp speech-to-text server for hotscribe
+# Exits as soon as no dictation session needs it, however that session ended
+StopWhenUnneeded=yes
+
+[Service]
+# Model, language, threads, port and GPU come from config.env
+EnvironmentFile=-%h/.config/hotscribe/config.env
+ExecStart=%h/.local/bin/hotscribe-server
+# Backstop: never outlive the longest possible session
+RuntimeMaxSec=330

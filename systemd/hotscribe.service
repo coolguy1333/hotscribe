@@ -1,0 +1,17 @@
+[Unit]
+Description=hotscribe live dictation
+# Pulls the model up with it; stop order is reversed, so the final words are
+# transcribed before the model goes down
+Requires=hotscribe-server.service
+After=hotscribe-server.service
+
+[Service]
+EnvironmentFile=-%h/.config/hotscribe/config.env
+ExecStart=%h/.local/bin/hotscribe-stream
+# Always unmute the other apps, even after a crash or timeout
+ExecStopPost=%h/.local/bin/hotscribe-stream --unmute
+# Stop (key release) sends SIGTERM -> types the remaining words, then exits.
+# Long enough for the last phrase on a CPU-only build.
+TimeoutStopSec=30
+# Safety net if a key release (or the second toggle press) is ever missed
+RuntimeMaxSec=300

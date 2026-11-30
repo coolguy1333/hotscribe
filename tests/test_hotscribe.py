@@ -1,0 +1,344 @@
+"""Tests for hotscribe: typing logic, config, mic selection and the shell wrappers.
+
+whisper, pactl, ydotool and systemctl are stubbed out, so this runs anywhere.
+"""
+import importlib.machinery
+import importlib.util
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BIN = os.path.join(HERE, "..", "bin")
+os.environ["XDG_RUNTIME_DIR"] = tempfile.mkdtemp()
+for _k in list(os.environ):                      # the developer's own settings must not leak in
+    if _k.startswith(("HOTSCRIBE_", "G4_")):
+        del os.environ[_k]
+_loader = importlib.machinery.SourceFileLoader("hotscribe_stream", os.path.join(BIN, "hotscribe-stream"))
+g4 = importlib.util.module_from_spec(importlib.util.spec_from_loader("hotscribe_stream", _loader))
+_loader.exec_module(g4)
+_real_transcribe = g4.transcribe
+
+
+class FakeDictation(g4.Dictation):
+    """Feeds scripted hypotheses and records what would be typed."""
+
+    def __init__(self, hyps):
+        super().__init__()
+        self.hyps = iter(hyps)
+        self.out = []
+        self.audio = bytearray(g4.RATE * 2 * 2)   # 2 s of audio, enough for any pass
+        self.speech = True
+
+    def type_words(self, words):
+        self.out += words
+
+
+def run(hyps, final):
+    d = FakeDictation(hyps)
+    g4.transcribe = lambda pcm, prompt: next(d.hyps)
+    for _ in range(len(hyps) - 1):
+        d.step()
+    d.audio = bytearray(g4.RATE * 2 * 2)
+    d.speech = True
+    g4.transcribe = lambda pcm, prompt: final
+    d.end_phrase()
+    return " ".join(d.out)
+
+
+class TypingTests(unittest.TestCase):
+    def test_types_stable_words_once(self):
+        hyps = ["And so much.", "And so my fellow", "And so my fellow Americans", "And so my fellow Americans, ask"]
+        self.assertEqual(run(hyps, "And so my fellow Americans, ask not."),
+                         "And so my fellow Americans, ask not.")
+
+    def test_unstable_tail_is_not_typed_early(self):
+        d = FakeDictation(["hello word", "hello world"])
+        g4.transcribe = lambda pcm, prompt: next(d.hyps)
+        d.step()
+        d.step()
+        self.assertEqual(d.out, ["hello"])         # "word"/"world" disagree, so it waits
+
+    def test_final_realigns_after_last_typed_word(self):
+        # Typed "my fellow" early; the final pass adds a leading word, which must not duplicate text
+        d = FakeDictation(["my fellow Americans", "my fellow Americans"])
+        g4.transcribe = lambda pcm, prompt: next(d.hyps)
+        d.step()
+        d.step()
+        self.assertEqual(d.out, ["my", "fellow"])
+        g4.transcribe = lambda pcm, prompt: "And so my fellow Americans."
+        d.end_phrase()
+        self.assertEqual(" ".join(d.out), "my fellow Americans.")
+
+    def test_norm_ignores_case_and_punctuation(self):
+        self.assertEqual(g4.norm("Americans,"), g4.norm("americans"))
+        self.assertEqual(g4.norm("don't"), "don't")
+
+
+    def tearDown(self):
+        g4.transcribe = _real_transcribe
+
+
+class ConfigTests(unittest.TestCase):
+    def test_defaults(self):
+        cfg = g4.load_config({})
+        self.assertEqual(cfg["MIC_DESC"], "")
+        self.assertEqual(cfg["TYPE_CMD"], ["ydotool", "type", "--key-delay", "3", "--"])
+        self.assertEqual(cfg["PORT"], "8178")
+        self.assertEqual((cfg["STEP"], cfg["PAUSE"], cfg["MAX_SEG"], cfg["SPEECH_RMS"]), (0.4, 0.6, 25.0, 150.0))
+        self.assertFalse(cfg["DEBUG"])
+        self.assertEqual(cfg["TEST_AUDIO_CMD"], "")
+
+    def test_module_uses_defaults_without_config(self):
+        self.assertEqual(g4.SERVER, "http://127.0.0.1:8178")
+        self.assertEqual((g4.STEP, g4.PAUSE, g4.MAX_SEG, g4.SPEECH_RMS), (0.4, 0.6, 25.0, 150.0))
+
+    def test_values_from_env(self):
+        cfg = g4.load_config({"HOTSCRIBE_MIC_DESC": "Mic (mic)", "HOTSCRIBE_PORT": "9000", "HOTSCRIBE_STEP": "0.5",
+                              "HOTSCRIBE_PAUSE": "1", "HOTSCRIBE_MAX_SEG": "20", "HOTSCRIBE_SPEECH_RMS": "300",
+                              "HOTSCRIBE_DEBUG": "1"})
+        self.assertEqual(cfg["MIC_DESC"], "Mic (mic)")
+        self.assertEqual(cfg["PORT"], "9000")
+        self.assertEqual((cfg["STEP"], cfg["PAUSE"], cfg["MAX_SEG"], cfg["SPEECH_RMS"]), (0.5, 1.0, 20.0, 300.0))
+        self.assertTrue(cfg["DEBUG"])
+
+    def test_legacy_g4_names_still_work(self):
+        cfg = g4.load_config({"G4_MIC_DESC": "Mic (mic)", "G4_DEBUG": "1", "G4_TYPE_CMD": "wtype"})
+        self.assertEqual(cfg["MIC_DESC"], "Mic (mic)")
+        self.assertTrue(cfg["DEBUG"])
+        self.assertEqual(cfg["TYPE_CMD"], ["wtype"])
+
+    def test_new_name_wins_over_legacy_and_empty_is_unset(self):
+        self.assertEqual(g4.load_config({"HOTSCRIBE_MIC_DESC": "USB", "G4_MIC_DESC": "Old"})["MIC_DESC"], "USB")
+        # config.env ships with `HOTSCRIBE_MIC_DESC=` empty; that must not hide G4_MIC_DESC
+        self.assertEqual(g4.load_config({"HOTSCRIBE_MIC_DESC": "", "G4_MIC_DESC": "Old"})["MIC_DESC"], "Old")
+        self.assertEqual(g4.load_config({"HOTSCRIBE_STEP": ""})["STEP"], 0.4)
+
+    def test_bad_values_fall_back_to_defaults(self):
+        cfg = g4.load_config({"HOTSCRIBE_STEP": "fast", "HOTSCRIBE_PAUSE": "-1", "HOTSCRIBE_PORT": "http",
+                              "HOTSCRIBE_SPEECH_RMS": "nan", "HOTSCRIBE_TYPE_CMD": "   "})
+        self.assertEqual((cfg["STEP"], cfg["PAUSE"], cfg["SPEECH_RMS"]), (0.4, 0.6, 150.0))
+        self.assertEqual(cfg["PORT"], "8178")
+        self.assertEqual(cfg["TYPE_CMD"][0], "ydotool")
+
+
+SOURCES = [{"index": 1, "name": "alsa_input.usb-mic", "description": "Mic (mic)"},
+           {"index": 2, "name": "alsa_input.pci-builtin", "description": "Built-in Audio Analog Stereo"}]
+
+
+def fake_pactl(default="alsa_input.pci-builtin", json_info=None):
+    def run(*args):
+        if args == ("-f", "json", "list", "sources"):
+            return json.dumps(SOURCES)
+        if args == ("get-default-source",):
+            return default + "\n" if default else ""
+        if args == ("-f", "json", "info"):
+            return json.dumps(json_info or {})
+        return ""
+    return run
+
+
+class MicTests(unittest.TestCase):
+    def test_no_description_uses_default_source(self):
+        with mock.patch.object(g4, "pactl", fake_pactl()):
+            self.assertEqual(g4.mic_source(""), "alsa_input.pci-builtin")
+
+    def test_default_source_from_json_info_on_older_pactl(self):
+        with mock.patch.object(g4, "pactl", fake_pactl(default="", json_info={"default_source_name": "x.mic"})):
+            self.assertEqual(g4.mic_source(""), "x.mic")
+
+    def test_no_default_source(self):
+        with mock.patch.object(g4, "pactl", fake_pactl(default="")):
+            self.assertIsNone(g4.mic_source(""))
+
+    def test_description_selects_source(self):
+        with mock.patch.object(g4, "pactl", fake_pactl()):
+            self.assertEqual(g4.mic_source("Mic (mic)"), "alsa_input.usb-mic")
+            self.assertEqual(g4.mic_source("alsa_input.usb-mic"), "alsa_input.usb-mic")   # name works too
+
+    def test_unknown_description_is_not_found(self):
+        # A wrong name must not silently fall back to another mic
+        with mock.patch.object(g4, "pactl", fake_pactl()):
+            self.assertIsNone(g4.mic_source("Nope"))
+
+
+class TypeCommandTests(unittest.TestCase):
+    def typed(self, env, words, any_typed=False):
+        d = g4.Dictation()
+        d.any_typed = any_typed
+        with mock.patch.dict(g4.CFG, g4.load_config(env)), mock.patch.object(g4.subprocess, "run") as run:
+            d.type_words(words)
+        return run.call_args[0][0] if run.called else None
+
+    def test_ydotool_by_default(self):
+        self.assertEqual(self.typed({}, ["hello", "world"]),
+                         ["ydotool", "type", "--key-delay", "3", "--", "hello world"])
+
+    def test_override_with_wtype(self):
+        self.assertEqual(self.typed({"HOTSCRIBE_TYPE_CMD": "wtype"}, ["hi"], any_typed=True), ["wtype", " hi"])
+
+    def test_override_with_quoted_args(self):
+        self.assertEqual(self.typed({"HOTSCRIBE_TYPE_CMD": "xdotool type --delay '5'"}, ["a"]),
+                         ["xdotool", "type", "--delay", "5", "a"])
+
+    def test_missing_type_command_is_logged_not_fatal(self):
+        d = g4.Dictation()
+        with mock.patch.dict(g4.CFG, {"TYPE_CMD": ["/nonexistent/typer"]}):
+            d.type_words(["hi"])
+        self.assertFalse(d.any_typed)
+
+    def test_nothing_to_type(self):
+        self.assertIsNone(self.typed({}, []))
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def run_script(name, *args, env=None):
+    return subprocess.run([os.path.join(BIN, name), *args], capture_output=True, text=True,
+                          env={**os.environ, **(env or {})})
+
+
+class WrapperTests(unittest.TestCase):
+    """bin/hotscribe (start/stop/toggle) and bin/hotscribe-server, with fake systemctl and whisper-server."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.calls = os.path.join(self.tmp, "calls")
+        with open(os.path.join(self.tmp, "systemctl"), "w") as f:
+            f.write('#!/bin/sh\necho "$*" >> "$CALLS"\n'
+                    'case "$*" in *" show "*) echo "${FAKE_STATE:-inactive}";; esac\n')
+        os.chmod(os.path.join(self.tmp, "systemctl"), 0o755)
+        self.env = {"PATH": self.tmp + os.pathsep + os.environ["PATH"], "CALLS": self.calls}
+
+    def hotscribe(self, *args, state=None):
+        env = dict(self.env, **({"FAKE_STATE": state} if state else {}))
+        r = run_script("hotscribe", *args, env=env)
+        calls = read(self.calls).splitlines() if os.path.exists(self.calls) else []
+        if os.path.exists(self.calls):
+            os.remove(self.calls)
+        return r.returncode, [c for c in calls if " show " not in c]
+
+    def test_start_and_stop_unchanged(self):
+        self.assertEqual(self.hotscribe("start"), (0, ["--user start --no-block hotscribe.service"]))
+        self.assertEqual(self.hotscribe("stop"), (0, ["--user stop --no-block hotscribe.service"]))
+
+    def test_toggle_starts_when_idle(self):
+        for state in ("inactive", "failed"):
+            self.assertEqual(self.hotscribe("toggle", state=state), (0, ["--user start --no-block hotscribe.service"]))
+
+    def test_toggle_stops_when_running(self):
+        for state in ("active", "activating"):
+            self.assertEqual(self.hotscribe("toggle", state=state), (0, ["--user stop --no-block hotscribe.service"]))
+
+    def test_toggle_ignores_press_while_finishing(self):
+        self.assertEqual(self.hotscribe("toggle", state="deactivating"), (0, []))
+
+    def test_old_g4_dictate_name_still_works(self):
+        r = run_script("g4-dictate", "start", env=self.env)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(read(self.calls).strip(), "--user start --no-block hotscribe.service")
+
+    def test_usage(self):
+        self.assertEqual(self.hotscribe("bogus")[0], 2)
+
+    def server_args(self, env):
+        fake = os.path.join(self.tmp, "whisper-server")
+        with open(fake, "w") as f:
+            f.write('#!/bin/sh\necho "GPU=${GGML_VK_VISIBLE_DEVICES-unset}" "$@"\n')
+        os.chmod(fake, 0o755)
+        model = os.path.join(self.tmp, "model.bin")
+        open(model, "w").close()
+        r = run_script("hotscribe-server", env={"HOTSCRIBE_WHISPER_SERVER": fake, "HOTSCRIBE_MODEL_FILE": model, **env})
+        return r, model
+
+    def test_server_defaults(self):
+        r, model = self.server_args({})
+        threads = max(1, os.cpu_count() // 2)
+        self.assertEqual(r.stdout.split(), ["GPU=unset", "--host", "127.0.0.1", "--port", "8178", "-m", model,
+                                            "-l", "en", "-t", str(threads), "--no-timestamps"])
+
+    def test_server_settings(self):
+        r, model = self.server_args({"HOTSCRIBE_PORT": "9000", "HOTSCRIBE_LANGUAGE": "auto",
+                                     "HOTSCRIBE_THREADS": "8", "HOTSCRIBE_GPU_DEVICE": "1"})
+        self.assertEqual(r.stdout.split(), ["GPU=1", "--host", "127.0.0.1", "--port", "9000", "-m", model,
+                                            "-l", "auto", "-t", "8", "--no-timestamps"])
+
+    def test_server_model_name_picks_file(self):
+        data = os.path.join(self.tmp, ".local", "share")
+        os.makedirs(os.path.join(data, "whisper"))
+        open(os.path.join(data, "whisper", "ggml-small-q5_1.bin"), "w").close()
+        fake = os.path.join(self.tmp, "ws")
+        with open(fake, "w") as f:
+            f.write('#!/bin/sh\necho "$@"\n')
+        os.chmod(fake, 0o755)
+        r = run_script("hotscribe-server", env={"HOME": self.tmp, "HOTSCRIBE_WHISPER_SERVER": fake,
+                                                "HOTSCRIBE_MODEL": "small-q5_1"})
+        self.assertIn(os.path.join(data, "whisper", "ggml-small-q5_1.bin"), r.stdout.split())
+
+    def test_server_reports_missing_model(self):
+        r = run_script("hotscribe-server", env={"HOTSCRIBE_WHISPER_SERVER": "/bin/true",
+                                                "HOTSCRIBE_MODEL_FILE": "/nonexistent.bin"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("model not found", r.stderr)
+
+    def test_server_rejects_bad_port(self):
+        r, _ = self.server_args({"HOTSCRIBE_PORT": "80; rm -rf /"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("HOTSCRIBE_PORT", r.stderr)
+
+
+class FakeWhisper(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.dumps({"text": " Hello world."}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class EndToEndTests(unittest.TestCase):
+    """The real hotscribe-stream process: test audio in, fake whisper-server, type command out."""
+
+    def test_dictation_types_transcript_and_exits_when_audio_ends(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeWhisper)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        tmp = tempfile.mkdtemp()
+        typed = os.path.join(tmp, "typed")
+        typer = os.path.join(tmp, "typer")
+        with open(typer, "w") as f:
+            f.write(f"#!{sys.executable}\nimport sys\nopen({typed!r}, 'a').write(sys.argv[-1])\n")
+        os.chmod(typer, 0o755)
+        # 1.5 s of a loud square wave, then end of stream
+        audio = f"{sys.executable} -c \"import sys; sys.stdout.buffer.write((b'\\x00\\x10' * 20 + b'\\x00\\xf0' * 20) * 600)\""
+        r = subprocess.run([sys.executable, os.path.join(BIN, "hotscribe-stream")], timeout=30,
+                           capture_output=True, text=True,
+                           env={**os.environ, "XDG_RUNTIME_DIR": tmp, "HOTSCRIBE_PORT": str(server.server_port),
+                                "HOTSCRIBE_TYPE_CMD": typer, "HOTSCRIBE_TEST_AUDIO_CMD": audio})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(read(typed), "Hello world.")
+        log = read(os.path.join(tmp, "hotscribe", "log"))
+        self.assertIn("stopped", log)
+        self.assertNotIn("Hello", log)          # dictated text stays out of the log unless debugging
+
+
+if __name__ == "__main__":
+    unittest.main()
