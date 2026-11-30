@@ -76,6 +76,32 @@ cd hotscribe
 
 Keep the cloned directory: the links point into it. Then set up a hotkey.
 
+### From a release download
+
+Each [release](https://github.com/coolguy1333/g4-dictate/releases) has `hotscribe-vX.Y.Z-linux.tar.gz` and a
+`SHA256SUMS` file. Download both, then:
+
+```sh
+sha256sum -c SHA256SUMS
+tar -xzf hotscribe-vX.Y.Z-linux.tar.gz
+cd hotscribe-vX.Y.Z
+./install.sh            # or --cpu / --cuda, as above
+```
+
+Keep the extracted folder; the links point into it. To upgrade, extract the new version, run its `install.sh`, then
+delete the old folder.
+
+**Arch:** each release also has a `PKGBUILD` with the tarball's checksum filled in (not on the AUR). Download it into an
+empty folder, then:
+
+```sh
+makepkg -si
+hotscribe-install       # as your user: builds whisper.cpp, downloads the model, sets up the units
+```
+
+The package puts the files in `/usr/share/hotscribe`. Before removing it with `pacman -R hotscribe`, run
+`hotscribe-install --uninstall`.
+
 ### Upgrading from g4-dictate 1.0
 
 Run `git pull && ./install.sh` once. It finds your old install, writes a `config.env` that keeps your previous
@@ -219,12 +245,15 @@ whisper.cpp build in place and prints their paths so you can delete them, and re
 | `gkeybind/release-actions.patch` | Adds `gN_release` actions to gkeybind |
 | `gkeybind/gkeybind.example.yml` | Example gkeybind bindings |
 | `install.sh` | Installer, see `./install.sh --help` |
+| `packaging/build-release.sh` | Builds and checks the release tarball, `SHA256SUMS` and `PKGBUILD` in `dist/` |
+| `packaging/PKGBUILD` | Arch package template, installs from the release tarball |
 
 ## Testing
 
 ```sh
 python3 -m unittest discover -s tests -v
-shellcheck bin/hotscribe bin/hotscribe-server bin/g4-dictate install.sh
+shellcheck bin/hotscribe bin/hotscribe-server bin/g4-dictate install.sh packaging/build-release.sh
+packaging/build-release.sh   # release files from the committed tree, into dist/
 ```
 
 For a full run without a mic, set `HOTSCRIBE_TEST_AUDIO_CMD` to a command that writes raw s16le 16 kHz mono to stdout,

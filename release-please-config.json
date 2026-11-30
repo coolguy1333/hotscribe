@@ -6,7 +6,10 @@
     ".": {
       "release-type": "simple",
       "package-name": "hotscribe",
-      "changelog-path": "CHANGELOG.md"
+      "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        {"type": "generic", "path": "packaging/PKGBUILD"}
+      ]
     }
   }
 }
