@@ -1,0 +1,33 @@
+# Arch package for hotscribe, built from the GitHub release tarball.
+# Each release has a ready PKGBUILD attached with the tarball's checksum filled in;
+# use that one. This copy is the template the release workflow fills in.
+# After installing, run `hotscribe-install` as your user (it builds whisper.cpp,
+# downloads the model and sets up the systemd user units).
+pkgname=hotscribe
+pkgver=1.1.0 # x-release-please-version
+pkgrel=1
+pkgdesc='Local dictation for Linux: hold a hotkey, talk, and whisper.cpp types it'
+arch=('any')
+url='https://github.com/coolguy1333/g4-dictate'
+license=('LicenseRef-PolyForm-Noncommercial-1.0.0')
+# Runtime, plus what hotscribe-install needs to build whisper.cpp
+depends=('bash' 'python' 'systemd' 'pipewire' 'libpulse' 'curl' 'git' 'cmake' 'gcc' 'make')
+optdepends=('ydotool: typing (the default typing tool)'
+            'wtype: typing on wlroots compositors'
+            'xdotool: typing on X11'
+            'shaderc: Vulkan build of whisper.cpp (the default)'
+            'vulkan-headers: Vulkan build of whisper.cpp (the default)'
+            'vulkan-icd-loader: Vulkan build of whisper.cpp (the default)'
+            'cuda: CUDA build of whisper.cpp (hotscribe-install --cuda)')
+source=("hotscribe-v$pkgver-linux.tar.gz::$url/releases/download/v$pkgver/hotscribe-v$pkgver-linux.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "hotscribe-v$pkgver"
+  install -d "$pkgdir/usr/share/hotscribe" "$pkgdir/usr/bin"
+  cp -r bin systemd gkeybind install.sh version.txt "$pkgdir/usr/share/hotscribe/"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/hotscribe/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/hotscribe/LICENSE"
+  ln -s /usr/share/hotscribe/install.sh "$pkgdir/usr/bin/hotscribe-install"
+  ln -s /usr/share/hotscribe/bin/hotscribe "$pkgdir/usr/bin/hotscribe"
+}
