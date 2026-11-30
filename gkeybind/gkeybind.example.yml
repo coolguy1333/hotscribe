@@ -1,0 +1,8 @@
+# G4 entries for /etc/gkeybind.yml. gkeybind runs as root, so the commands
+# switch to your user and point at your session's runtime dir and D-Bus.
+# Replace USER and 1000 (your uid) with your own.
+actions:
+  g4:
+    - command: runuser -u USER -- env HOME=/home/USER XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /home/USER/.local/bin/g4-dictate start
+  g4_release:
+    - command: runuser -u USER -- env HOME=/home/USER XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /home/USER/.local/bin/g4-dictate stop

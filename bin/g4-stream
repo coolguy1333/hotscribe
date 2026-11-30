@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Live push-to-talk dictation (G4). Started on key press, SIGTERM on release.
+
+Streams "Mic (mic)" audio, re-transcribes the current phrase every STEP seconds
+with the local whisper-server and types words as soon as two consecutive passes
+agree on them (so nothing ever has to be backspaced). A pause ends the phrase.
+On release it types whatever is left; systemd then stops whisper-server.
+"""
+import array, io, json, math, os, re, signal, subprocess, sys, threading, time, urllib.request, uuid, wave
+
+RATE = 16000
+FRAME = 480                 # 30 ms
+STEP = 0.4                  # seconds between re-transcriptions
+PAUSE = 0.6                 # silence that ends a phrase
+MAX_SEG = 25.0              # force a phrase break before whisper's 30 s window
+SPEECH_RMS = 150
+SERVER = "http://127.0.0.1:8178"
+MIC_DESC = os.environ.get("G4_MIC_DESC", "Mic (mic)")   # PipeWire source description
+RUN = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+LOG = os.path.join(RUN, "g4-dictate", "log")
+HALLUCINATIONS = {"", "[blank_audio]", "(silence)", "[silence]", "thank you.", "thanks for watching!",
+                  "you", "thank you", "bye.", "(music)", "[music]"}
+
+os.makedirs(os.path.dirname(LOG), exist_ok=True)
+os.environ.setdefault("YDOTOOL_SOCKET", os.path.join(RUN, ".ydotool_socket"))
+
+
+def log(msg):
+    with open(LOG, "a") as f:
+        f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+
+
+def mic_source():
+    out = subprocess.run(["pactl", "list", "sources"], capture_output=True, text=True).stdout
+    name = None
+    for line in out.splitlines():
+        if line.startswith("\tName: "):
+            name = line[7:]
+        elif line.startswith("\tDescription: ") and line[14:] == MIC_DESC:
+            return name
+    return None
+
+
+def server_ready(timeout=3.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            urllib.request.urlopen(SERVER + "/", timeout=0.2).read()
+            return True
+        except Exception:
+            time.sleep(0.02)
+    return False
+
+
+def transcribe(pcm: bytes, prompt: str) -> str:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE); w.writeframes(pcm)
+    b = uuid.uuid4().hex
+    parts = []
+    for k, v in (("response_format", "json"), ("temperature", "0.0"), ("prompt", prompt)):
+        parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    parts.append(f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
+                 f'Content-Type: audio/wav\r\n\r\n'.encode() + buf.getvalue() + b"\r\n")
+    parts.append(f"--{b}--\r\n".encode())
+    req = urllib.request.Request(SERVER + "/inference", data=b"".join(parts),
+                                 headers={"Content-Type": f"multipart/form-data; boundary={b}"})
+    text = json.loads(urllib.request.urlopen(req, timeout=15).read()).get("text", "")
+    text = " ".join(text.split())
+    return "" if text.lower() in HALLUCINATIONS else text
+
+
+# --- mute other apps (Discord etc.) listening to the mic while dictating ---
+MUTED_FILE = os.path.join(RUN, "g4-dictate", "muted.json")
+OWN_NODE = "g4-dictate"
+
+
+def mute_others(src):
+    """Mute every app stream recording from src except ours; remember what we muted."""
+    try:
+        muted = set(json.load(open(MUTED_FILE)))
+    except Exception:
+        muted = set()
+    out = subprocess.run(["pactl", "-f", "json", "list", "source-outputs"], capture_output=True, text=True).stdout
+    srcs = subprocess.run(["pactl", "-f", "json", "list", "sources"], capture_output=True, text=True).stdout
+    src_idx = next((x["index"] for x in json.loads(srcs) if x["name"] == src), None)
+    for o in json.loads(out or "[]"):
+        if o["source"] != src_idx or o["mute"] or o["properties"].get("node.name") == OWN_NODE:
+            continue
+        subprocess.run(["pactl", "set-source-output-mute", str(o["index"]), "1"])
+        muted.add(o["index"])
+        log(f"muted {o['properties'].get('application.name') or o['properties'].get('node.name')} ({o['index']})")
+    with open(MUTED_FILE, "w") as f:
+        json.dump(sorted(muted), f)
+
+
+def unmute_others():
+    """Undo mute_others(). Also run by systemd ExecStopPost, so it happens even after a crash."""
+    try:
+        muted = json.load(open(MUTED_FILE))
+    except Exception:
+        return
+    for i in muted:
+        subprocess.run(["pactl", "set-source-output-mute", str(i), "0"], stderr=subprocess.DEVNULL)
+    os.remove(MUTED_FILE)
+    log(f"unmuted {len(muted)} stream(s)")
+
+
+def norm(w):
+    return re.sub(r"[^\w']", "", w.lower())
+
+
+class Dictation:
+    def __init__(self):
+        self.audio = bytearray()     # current phrase
+        self.lock = threading.Lock()
+        self.prev = []               # previous hypothesis (words)
+        self.typed = 0               # words of this phrase already typed
+        self.typed_words = []
+        self.rms_tail = []           # recent per-frame speech flags
+        self.any_typed = False
+        self.context = ""            # recent text, fed back as prompt
+        self.speech = False
+        self.silent_frames = 0
+        self.done = threading.Event()
+
+    def type_words(self, words):
+        if not words:
+            return
+        s = " ".join(words)
+        if self.any_typed:
+            s = " " + s
+        subprocess.run(["ydotool", "type", "--key-delay", "3", "--", s], stderr=subprocess.DEVNULL)
+        self.any_typed = True
+        log("typed: " + s.strip())
+
+    def step(self, final=False):
+        with self.lock:
+            pcm = bytes(self.audio)
+            had_speech = self.speech
+        if not had_speech or len(pcm) < RATE * 2 * (0.3 if final else 1.0):
+            return len(pcm)
+        try:
+            words = transcribe(pcm, self.context).split()
+            if os.environ.get("G4_DEBUG"):
+                log(f"  hyp{'(final)' if final else ''} {len(pcm)/RATE/2:.1f}s: {' '.join(words)}")
+        except Exception as e:
+            log(f"transcribe error: {e}")
+            return len(pcm)
+        if final:
+            # Re-align: continue after the last typed word wherever it landed
+            start = self.typed
+            if self.typed:
+                last = norm(self.typed_words[-1])
+                hits = [i for i, w in enumerate(words) if norm(w) == last]
+                if hits:
+                    start = min(hits, key=lambda i: abs(i - (self.typed - 1))) + 1
+            self.type_words(words[start:])
+            self.context = (self.context + " " + " ".join(words))[-200:]
+        else:
+            # Local agreement: words two passes agree on are stable; hold back the
+            # newest one since whisper often revises the word at the cut
+            agree = 0
+            for a, b in zip(self.prev, words):
+                if norm(a) != norm(b):
+                    break
+                agree += 1
+            self.prev = words
+            commit = max(0, min(agree, len(words) - 1))
+            if commit > self.typed:
+                self.type_words(words[self.typed:commit])
+                self.typed_words += words[self.typed:commit]
+                self.typed = commit
+        return len(pcm)
+
+    def end_phrase(self):
+        n = self.step(final=True)
+        with self.lock:
+            del self.audio[:n]       # keep audio that arrived during transcription
+            self.speech = any(self.rms_tail[-int(0.3 * RATE / FRAME):])
+        self.prev, self.typed, self.typed_words = [], 0, []
+
+    def feed(self, chunk):
+        a = array.array("h"); a.frombytes(chunk)
+        rms = math.sqrt(sum(x * x for x in a) / max(1, len(a)))
+        with self.lock:
+            self.audio += chunk
+            self.rms_tail = (self.rms_tail + [rms > SPEECH_RMS])[-50:]
+            if rms > SPEECH_RMS:
+                self.speech, self.silent_frames = True, 0
+            else:
+                self.silent_frames += 1
+            pause = self.speech and self.silent_frames * FRAME / RATE >= PAUSE
+            too_long = len(self.audio) / (RATE * 2) >= MAX_SEG
+            if not self.speech and len(self.audio) > RATE * 2:
+                del self.audio[:-RATE]   # keep only 0.5 s of leading silence
+        return pause or too_long
+
+
+def main():
+    test_cmd = os.environ.get("G4_TEST_AUDIO_CMD")   # testing: raw s16 16 kHz mono on stdout
+    src = "test" if test_cmd else mic_source()
+    if not src:
+        log(f"source '{MIC_DESC}' not found")
+        return 1
+    if not test_cmd:
+        mute_others(src)
+    cmd = test_cmd.split() if test_cmd else [
+        "pw-record", "--raw", "-P", f"{{ node.name = {OWN_NODE} application.name = {OWN_NODE} }}", "--target", src, "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
+    rec = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    d = Dictation()
+    stopping = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+    signal.signal(signal.SIGINT, lambda *_: stopping.set())
+    log(f"streaming from {src}")
+
+    phrase_end = threading.Event()
+
+    def reader():
+        while True:
+            chunk = rec.stdout.read(FRAME * 2)
+            if not chunk:
+                break
+            if d.feed(chunk):
+                phrase_end.set()
+        d.done.set()
+
+    threading.Thread(target=reader, daemon=True).start()
+    ready = server_ready()
+    if not ready:
+        log("whisper-server not reachable")
+
+    while not stopping.is_set():
+        stopping.wait(STEP)
+        if stopping.is_set() or not ready:
+            break
+        if not test_cmd:
+            mute_others(src)        # catches apps that start listening mid-hold
+        if phrase_end.is_set():
+            phrase_end.clear()
+            d.end_phrase()
+        else:
+            d.step()
+
+    time.sleep(0.15)                 # tail of the last word
+    rec.send_signal(signal.SIGINT)
+    d.done.wait(1)
+    unmute_others()                  # unmute right away; final words are only typing
+    if ready:
+        d.end_phrase()
+    log("stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--unmute"]:
+        unmute_others()
+        sys.exit(0)
+    sys.exit(main())
