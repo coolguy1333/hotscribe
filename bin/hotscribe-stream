@@ -149,12 +149,23 @@ def read_muted():
         return set()
 
 
+def listens_to(o, src, src_idx):
+    """True if source-output o records from src, or asked for src but PipeWire put it elsewhere.
+
+    The second case happens when the mic's node is recreated (e.g. the mixer app restarts):
+    apps like Discord fall back to another mic, keep target.object=src, and still hear you.
+    """
+    target = o["properties"].get("target.object")
+    return o["source"] == src_idx or (target is not None and target in (src, str(src_idx)))
+
+
 def mute_others(src):
     """Mute every app stream recording from src except ours; remember what we muted."""
     muted = read_muted()
     src_idx = next((x["index"] for x in pactl_json("list", "sources") if x["name"] == src), None)
     for o in pactl_json("list", "source-outputs"):
-        if o["source"] != src_idx or o["mute"] or o["properties"].get("node.name") == OWN_NODE:
+        if (not listens_to(o, src, src_idx) or o["mute"]
+                or o["properties"].get("node.name") == OWN_NODE):
             continue
         subprocess.run(["pactl", "set-source-output-mute", str(o["index"]), "1"])
         muted.add(o["index"])
