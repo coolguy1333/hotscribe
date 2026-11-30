@@ -8,7 +8,7 @@ pkgver=1.2.0 # x-release-please-version
 pkgrel=1
 pkgdesc='Local dictation for Linux: hold a hotkey, talk, and whisper.cpp types it'
 arch=('any')
-url='https://github.com/coolguy1333/g4-dictate'
+url='https://github.com/coolguy1333/hotscribe'
 license=('LicenseRef-PolyForm-Noncommercial-1.0.0')
 # Runtime, plus what hotscribe-install needs to build whisper.cpp
 depends=('bash' 'python' 'systemd' 'pipewire' 'libpulse' 'curl' 'git' 'cmake' 'gcc' 'make')
