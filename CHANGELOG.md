@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/coolguy1333/g4-dictate/compare/v1.1.0...v1.2.0) (2026-11-30)
+
+
+### Features
+
+* attach Linux release tarball and Arch PKGBUILD to releases ([c80d8dd](https://github.com/coolguy1333/g4-dictate/commit/c80d8dd6b35f3dcd9818ce08055145f1f861f6a6))
+
 ## [1.1.0](https://github.com/coolguy1333/g4-dictate/compare/v1.0.0...v1.1.0) (2026-11-30)
 
 
