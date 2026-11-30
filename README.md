@@ -1,78 +1,235 @@
-# g4-dictate
+# hotscribe
 
-Hold the **G4** key on a Logitech G-key keyboard to dictate. Your words are typed into the focused window while
-you talk, and the speech model runs only while the key is held.
+Local, private dictation for Linux. Hold a hotkey and talk; your words are typed into the focused window while you
+speak. Speech recognition runs on your own machine with [whisper.cpp](https://github.com/ggml-org/whisper.cpp), and the
+model is only loaded while you dictate.
 
-- **Local and fast:** [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `large-v3-turbo` (q5_0) on the GPU through
-  Vulkan. The model loads in about 0.2 s, while you're already talking.
+(Formerly `g4-dictate`, which only supported the G4 key on Logitech keyboards. The `g4-dictate` command still works.)
+
+- **Local and fast:** whisper.cpp `large-v3-turbo` (q5_0) on the GPU through Vulkan (CUDA and CPU-only builds also
+  work). The model loads in about 0.2 s, while you're already talking.
 - **Types while you talk:** the current phrase is re-transcribed every 0.4 s, and a word is typed once two passes agree on
   it, so nothing has to be backspaced. A 0.6 s pause ends a phrase.
-- **Nothing runs when idle:** `whisper-server` has `StopWhenUnneeded=yes` and only `g4-stream.service` pulls it up, so it
-  exits when dictation ends, including after a crash. Each hold is capped at 5 minutes in case a key release is missed.
-- **Mutes you elsewhere:** while G4 is held, every other app recording from the mic (Discord and so on) is muted at stream
-  level, and unmuted on release. The unmute also runs as `ExecStopPost`, so you can't get stuck muted.
+- **Nothing runs when idle:** `hotscribe-server` has `StopWhenUnneeded=yes` and only `hotscribe.service` pulls it up, so
+  it exits when dictation ends, including after a crash. Each dictation is capped at 5 minutes in case a key release is
+  missed.
+- **Mutes you elsewhere:** while you dictate, every other app recording from the mic (Discord and so on) is muted at
+  stream level, and unmuted afterwards. The unmute also runs as `ExecStopPost`, so you can't get stuck muted.
+- **Any hotkey:** push-to-talk (start on press, stop on release) or toggle (press to start, press again to stop).
 
-Measured on an RTX 5080 + Ryzen 9 9950X3D: ~860 MB VRAM, ~5% average GPU, ~17% of one CPU core and ~420 MB RAM while held.
-Nothing while idle, apart from `ydotoold` (~2 MB).
+Measured on one machine (RTX 5080, Ryzen 9 9950X3D, Vulkan, `large-v3-turbo` q5_0): ~860 MB VRAM, ~5% average GPU, ~17%
+of one CPU core and ~420 MB RAM while dictating, nothing while idle apart from `ydotoold` (~2 MB). Your numbers will
+differ.
 
 ## How it works
 
 ```
-G4 down  -> gkeybind -> g4-dictate start -> systemctl --user start g4-stream.service
-                                              |- whisper-server.service (Requires=, StopWhenUnneeded)
-                                              '- g4-stream: pw-record -> VAD/phrases -> whisper -> ydotool type
-G4 up    -> gkeybind -> g4-dictate stop  -> systemctl --user stop g4-stream.service
-                                              '- types the last words, unmutes apps; whisper-server then exits
+key down -> hotscribe start -> systemctl --user start hotscribe.service
+                                 |- hotscribe-server.service (Requires=, StopWhenUnneeded): whisper-server
+                                 '- hotscribe-stream: pw-record -> phrases -> whisper -> ydotool type
+key up   -> hotscribe stop  -> systemctl --user stop hotscribe.service
+                                 '- types the last words, unmutes apps; hotscribe-server then exits
 ```
 
-| Path | What it is |
+`hotscribe toggle` does start or stop depending on whether dictation is running.
+
+## Requirements
+
+- Linux with systemd (user services) and PipeWire (`pw-record`, `pactl`)
+- `ydotool` 1.0 or newer for typing, with your user in the `input` group (or another typing tool, see
+  [Configuration](#configuration))
+- For the default Vulkan build: a GPU with a Vulkan driver, plus `glslc` and the Vulkan headers.
+  No supported GPU? Use the CPU-only build (`./install.sh --cpu`) with a smaller model.
+- `git`, `cmake`, a C++ compiler, `curl`, `python3`
+
+| Distro | Command |
 |---|---|
-| `bin/g4-stream` | The dictation process (Python, standard library only) |
-| `bin/g4-dictate` | Start/stop wrapper that gkeybind calls |
-| `systemd/` | User units: `g4-stream.service` and `whisper-server.service` |
-| `gkeybind/release-actions.patch` | Adds `gN_release` actions to [gkeybind](https://github.com/nickbclifford/gkeybind) (it only fires on key press) |
-| `gkeybind/gkeybind.example.yml` | The G4 bindings |
-| `install.sh` | Builds whisper.cpp, downloads the model, links the scripts and units |
+| Arch | `sudo pacman -S --needed git cmake gcc curl python pipewire libpulse ydotool shaderc vulkan-headers vulkan-icd-loader` |
+| Debian / Ubuntu | `sudo apt install git cmake g++ curl python3 pipewire-bin pulseaudio-utils ydotool glslc libvulkan-dev` |
+| Fedora | `sudo dnf install git cmake gcc-c++ curl python3 pipewire-utils pulseaudio-utils ydotool glslc vulkan-headers vulkan-loader-devel` |
 
-## Setup
+For `--cpu` you can leave out the Vulkan packages (`shaderc`/`glslc` and the headers). For `--cuda` you need the CUDA
+toolkit (`nvcc`) instead. `install.sh` checks all of this and prints the install command for anything missing; it never
+runs `sudo` itself.
 
-Requirements: PipeWire (`pw-record`, `pactl`), `ydotool` with your user in the `input` group, a Vulkan GPU,
-`cmake`/`git`/`curl`/`python3`, and for gkeybind, `crystal` and `shards`. On Arch:
+Debian 12 and Ubuntu 22.04 ship ydotool 0.1.x. If typing doesn't work with it, use `wtype` or `xdotool` instead (see
+`HOTSCRIBE_TYPE_CMD`).
 
-```sh
-sudo pacman -S --needed crystal shards ydotool vulkan-headers cmake
-./install.sh
-```
-
-Then patch gkeybind and add the bindings (needs root):
+## Install
 
 ```sh
-git clone https://github.com/nickbclifford/gkeybind && cd gkeybind
-git apply /path/to/g4-dictate/gkeybind/release-actions.patch && shards install && make
-sudo install -m755 bin/gkeybind /usr/bin/gkeybind
-# merge gkeybind/gkeybind.example.yml into /etc/gkeybind.yml, then:
-sudo systemctl restart gkeybind
+git clone https://github.com/coolguy1333/g4-dictate hotscribe
+cd hotscribe
+./install.sh            # Vulkan (default)
+./install.sh --cpu      # or: CPU only
+./install.sh --cuda     # or: NVIDIA CUDA
 ```
 
-An AUR update of gkeybind replaces the patched binary. If G4 stops ending dictation on release, rebuild and reinstall it.
+`install.sh` is safe to re-run. It:
+
+1. writes `~/.config/hotscribe/config.env` with comments, if it doesn't exist yet
+2. builds whisper.cpp's server (pinned release) in `~/.local/share/hotscribe/whisper.cpp`; set `WHISPER_DIR` to use
+   another directory
+3. downloads the model from `HOTSCRIBE_MODEL` to `~/.local/share/whisper/`
+4. links `bin/` into `~/.local/bin` and `systemd/` into `~/.config/systemd/user`
+5. enables `ydotool.service` and checks that ydotool can work (the `input` group and `/dev/uinput`)
+
+Keep the cloned directory: the links point into it. Then set up a hotkey.
+
+### Upgrading from g4-dictate 1.0
+
+Run `git pull && ./install.sh` once. It finds your old install, writes a `config.env` that keeps your previous
+settings (`Mic (mic)`, 8 threads, GPU 0), reuses `~/src/whisper.cpp` and the downloaded model, and replaces the old
+`g4-stream.service` and `whisper-server.service` links. Your gkeybind bindings keep working because `g4-dictate`
+still runs `hotscribe`.
+
+## Choosing a hotkey
+
+Bind `hotscribe start` to the key press and `hotscribe stop` to the release for push-to-talk. If your hotkey tool can
+only run something on press, bind `hotscribe toggle`. Use the full path (`~/.local/bin/hotscribe`) because hotkey tools
+often don't have `~/.local/bin` in their `PATH`.
+
+**Hyprland** (push-to-talk), in `hyprland.conf`:
+
+```
+bind  = , F9, exec, ~/.local/bin/hotscribe start
+bindr = , F9, exec, ~/.local/bin/hotscribe stop
+```
+
+**Sway** (push-to-talk), in `~/.config/sway/config`:
+
+```
+bindsym F9 exec ~/.local/bin/hotscribe start
+bindsym --release F9 exec ~/.local/bin/hotscribe stop
+```
+
+**sxhkd** (X11; push-to-talk, `@` means on release), in `~/.config/sxhkd/sxhkdrc`:
+
+```
+F9
+    ~/.local/bin/hotscribe start
+@F9
+    ~/.local/bin/hotscribe stop
+```
+
+**GNOME** (toggle): Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts → `+`. Command:
+`sh -c '$HOME/.local/bin/hotscribe toggle'`, then pick a shortcut.
+
+**KDE Plasma** (toggle): System Settings → Keyboard → Shortcuts → Add New → Command or Script. Command:
+`sh -c '$HOME/.local/bin/hotscribe toggle'`, then pick a shortcut.
+
+**keyd** (toggle). keyd runs commands as root, so switch to your user and point at your session (replace `you` and
+`1000` with your user name and `id -u`), in `/etc/keyd/default.conf`:
+
+```
+[main]
+f9 = command(runuser -u you -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /home/you/.local/bin/hotscribe toggle)
+```
+
+**gkeybind** (Logitech G-keys, push-to-talk). [gkeybind](https://github.com/nickbclifford/gkeybind) only runs actions on
+key press, so `gkeybind/release-actions.patch` adds `gN_release` actions. It needs `crystal` and `shards` (Arch:
+`sudo pacman -S crystal shards`, others: [crystal-lang.org/install](https://crystal-lang.org/install/)) plus libkeyleds,
+libevdev and libxkbcommon.
+
+```sh
+./install.sh --gkeybind        # builds the patched gkeybind and prints the sudo commands to install it
+./install.sh --print-gkeybind  # prints the gkeybind.yml lines with your user name, home and uid
+```
+
+Merge the printed lines into `/etc/gkeybind.yml`, then `sudo systemctl restart gkeybind`. An AUR update of gkeybind
+replaces the patched binary; if releasing the key stops ending dictation, run `./install.sh --gkeybind` again.
 
 ## Configuration
 
-- **Mic:** the PipeWire source is found by its description, `Mic (mic)` by default. To change it, add a drop-in for
-  `g4-stream.service` with `Environment=G4_MIC_DESC=Your Source`.
-- **GPU:** `GGML_VK_VISIBLE_DEVICES=0` in `whisper-server.service` picks the Vulkan device.
-- **Timing:** `STEP`, `PAUSE`, `MAX_SEG` and `SPEECH_RMS` are at the top of `bin/g4-stream`.
-- **Log:** `$XDG_RUNTIME_DIR/g4-dictate/log`. Set `G4_DEBUG=1` to log every hypothesis.
+Everything is in `~/.config/hotscribe/config.env`, which both units load. Changes apply from the next dictation. Values
+with spaces go in double quotes, and an empty value means the default.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `HOTSCRIBE_MIC_DESC` | system default source | PipeWire source to record, by description (as in your sound settings) or name (`pactl list sources short`). `G4_MIC_DESC` still works. |
+| `HOTSCRIBE_LANGUAGE` | `en` | Spoken language code, or `auto` to detect it |
+| `HOTSCRIBE_MODEL` | `large-v3-turbo-q5_0` | Whisper model; re-run `./install.sh` after changing it to download it. Smaller: `small-q5_1`, `base.en`, `tiny.en` ([all names](https://huggingface.co/ggerganov/whisper.cpp/tree/main)) |
+| `HOTSCRIBE_THREADS` | half of the CPU threads | CPU threads for whisper |
+| `HOTSCRIBE_PORT` | `8178` | Port for whisper-server (127.0.0.1 only) |
+| `HOTSCRIBE_GPU_DEVICE` | first GPU | GPU index for Vulkan or CUDA |
+| `HOTSCRIBE_TYPE_CMD` | `ydotool type --key-delay 3 --` | Typing command; the text is added as the last argument. E.g. `wtype` (wlroots compositors like Sway and Hyprland) or `"xdotool type --delay 3 --"` (X11). `G4_TYPE_CMD` also works. |
+| `HOTSCRIBE_STEP` | `0.4` | Seconds between re-transcriptions |
+| `HOTSCRIBE_PAUSE` | `0.6` | Seconds of silence that end a phrase |
+| `HOTSCRIBE_MAX_SEG` | `25` | Longest phrase in seconds (whisper's window is 30 s) |
+| `HOTSCRIBE_SPEECH_RMS` | `150` | Loudness that counts as speech; raise it if background noise keeps phrases open |
+| `HOTSCRIBE_DEBUG` | off | `1` logs every hypothesis and the typed text |
+| `HOTSCRIBE_MODEL_FILE` | | Full path to a model file, instead of `HOTSCRIBE_MODEL` |
+| `HOTSCRIBE_WHISPER_SERVER` | `~/.local/share/hotscribe/whisper-server` | A `whisper-server` binary to use instead of the one `install.sh` built |
+
+The log is in `$XDG_RUNTIME_DIR/hotscribe/log` (cleared at logout). Dictated text is only logged with
+`HOTSCRIBE_DEBUG=1`. To change the 5-minute cap, add a drop-in with `systemctl --user edit hotscribe.service` that sets
+`RuntimeMaxSec=` (and the same, plus 30 s, on `hotscribe-server.service`).
+
+## Troubleshooting
+
+Start with the log and the journal:
+
+```sh
+cat "$XDG_RUNTIME_DIR/hotscribe/log"
+journalctl --user -u hotscribe -u hotscribe-server -b
+```
+
+**No mic found** (`no default mic source found` or `mic source '...' not found`): check `pactl list sources short` and
+`pactl get-default-source`. Pick your mic as the default input in your sound settings, or set `HOTSCRIBE_MIC_DESC` to
+its description or name exactly.
+
+**Nothing types:** try `ydotool type hello` in a terminal.
+- `failed to connect socket`: `ydotoold` isn't running. `systemctl --user enable --now ydotool.service`; if your distro
+  has no user unit for it, start `ydotoold` another way (for example from your compositor's autostart).
+- Permission errors on `/dev/uinput`: add yourself to `input` (`sudo usermod -aG input $USER`), then log out and back in.
+  If that's not enough, `install.sh` prints a udev rule that gives the `input` group access to `/dev/uinput`.
+- Typing works in a terminal but not from the hotkey: check the log for `type command ... failed`.
+- Or switch tools: `HOTSCRIBE_TYPE_CMD=wtype` on Sway/Hyprland, `"xdotool type --delay 3 --"` on X11.
+
+**Stuck muted** in another app: run `~/.local/bin/hotscribe-stream --unmute`. If that doesn't help, unmute the app's
+recording stream in `pavucontrol` (Recording tab).
+
+**GPU not found**, or slow transcription: `journalctl --user -u hotscribe-server -b` shows which device whisper.cpp
+used. Check that `vulkaninfo --summary` (from `vulkan-tools`) lists your GPU; if not, install its Vulkan driver (Mesa
+`vulkan-radeon`/`vulkan-intel` on Arch, `mesa-vulkan-drivers` on Debian/Ubuntu/Fedora, or NVIDIA's driver). With more
+than one GPU, set `HOTSCRIBE_GPU_DEVICE`. Without a usable GPU, run `./install.sh --cpu` and set a smaller
+`HOTSCRIBE_MODEL` such as `base.en` or `small-q5_1`.
+
+**`whisper-server not reachable`**: the server didn't start within 20 s. `journalctl --user -u hotscribe-server -b`
+says why (missing model, port in use, ...). Make sure `HOTSCRIBE_PORT` is free.
+
+## Uninstall
+
+```sh
+./install.sh --uninstall
+```
+
+This stops dictation and removes the links and units `install.sh` made. It leaves your config, the models and the
+whisper.cpp build in place and prints their paths so you can delete them, and reminds you to remove your hotkey.
+
+## Files
+
+| Path | What it is |
+|---|---|
+| `bin/hotscribe` | `start` / `stop` / `toggle`, what your hotkey calls |
+| `bin/hotscribe-stream` | The dictation process (Python, standard library only) |
+| `bin/hotscribe-server` | Starts whisper-server with the settings from `config.env` |
+| `bin/g4-dictate` | The old name of `hotscribe`, for existing bindings |
+| `systemd/` | User units: `hotscribe.service` and `hotscribe-server.service` |
+| `gkeybind/release-actions.patch` | Adds `gN_release` actions to gkeybind |
+| `gkeybind/gkeybind.example.yml` | Example gkeybind bindings |
+| `install.sh` | Installer, see `./install.sh --help` |
 
 ## Testing
 
 ```sh
 python3 -m unittest discover -s tests -v
+shellcheck bin/hotscribe bin/hotscribe-server bin/g4-dictate install.sh
 ```
 
-For a full run without a mic, set `G4_TEST_AUDIO_CMD` to a command that writes raw s16le 16 kHz mono to stdout, e.g.
-`ffmpeg -re -i samples/jfk.wav -f s16le -ac 1 -ar 16000 -`, and put a stub `ydotool` first in `PATH`. App muting is
-skipped in test mode.
+For a full run without a mic, set `HOTSCRIBE_TEST_AUDIO_CMD` to a command that writes raw s16le 16 kHz mono to stdout,
+e.g. `ffmpeg -re -i samples/jfk.wav -f s16le -ac 1 -ar 16000 -`, and `HOTSCRIBE_TYPE_CMD=echo`. App muting is skipped in
+test mode.
 
 ## Contributing
 

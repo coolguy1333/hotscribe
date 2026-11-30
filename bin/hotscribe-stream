@@ -1,47 +1,112 @@
 #!/usr/bin/env python3
-"""Live push-to-talk dictation (G4). Started on key press, SIGTERM on release.
+"""hotscribe live dictation. Started by `hotscribe start`, SIGTERM on `hotscribe stop`.
 
-Streams "Mic (mic)" audio, re-transcribes the current phrase every STEP seconds
-with the local whisper-server and types words as soon as two consecutive passes
-agree on them (so nothing ever has to be backspaced). A pause ends the phrase.
-On release it types whatever is left; systemd then stops whisper-server.
+Streams the mic, re-transcribes the current phrase every STEP seconds with the
+local whisper-server and types words as soon as two consecutive passes agree on
+them (so nothing ever has to be backspaced). A pause ends the phrase. On stop it
+types whatever is left; systemd then stops whisper-server.
+
+Settings come from the environment (~/.config/hotscribe/config.env via systemd).
 """
-import array, io, json, math, os, re, signal, subprocess, sys, threading, time, urllib.request, uuid, wave
+import array, io, json, math, os, re, shlex, signal, subprocess, sys, threading, time, urllib.request, uuid, wave
 
 RATE = 16000
 FRAME = 480                 # 30 ms
-STEP = 0.4                  # seconds between re-transcriptions
-PAUSE = 0.6                 # silence that ends a phrase
-MAX_SEG = 25.0              # force a phrase break before whisper's 30 s window
-SPEECH_RMS = 150
-SERVER = "http://127.0.0.1:8178"
-MIC_DESC = os.environ.get("G4_MIC_DESC", "Mic (mic)")   # PipeWire source description
+DEFAULT_TYPE_CMD = "ydotool type --key-delay 3 --"
+# Older names from g4-dictate 1.0, still honoured when the new one is unset
+LEGACY = {"MIC_DESC": "G4_MIC_DESC", "TYPE_CMD": "G4_TYPE_CMD", "DEBUG": "G4_DEBUG",
+          "TEST_AUDIO_CMD": "G4_TEST_AUDIO_CMD"}
+NUMBERS = {                 # name: (default, minimum)
+    "STEP": (0.4, 0.05),    # seconds between re-transcriptions
+    "PAUSE": (0.6, 0.1),    # silence that ends a phrase
+    "MAX_SEG": (25.0, 2.0), # force a phrase break before whisper's 30 s window
+    "SPEECH_RMS": (150.0, 1.0),  # frame loudness (s16 RMS) that counts as speech
+}
+_config_errors = []
+
+
+def setting(env, name, default=""):
+    """HOTSCRIBE_<name>, else its 1.0 G4_ name, else default. Empty counts as unset."""
+    for key in ("HOTSCRIBE_" + name, LEGACY.get(name)):
+        if key and env.get(key, "").strip():
+            return env[key].strip()
+    return default
+
+
+def load_config(env):
+    cfg = {"MIC_DESC": setting(env, "MIC_DESC"),          # PipeWire source description or name; "" = default source
+           "TYPE_CMD": shlex.split(setting(env, "TYPE_CMD", DEFAULT_TYPE_CMD)),
+           "DEBUG": setting(env, "DEBUG") not in ("", "0"),
+           "TEST_AUDIO_CMD": setting(env, "TEST_AUDIO_CMD"),   # testing: raw s16 16 kHz mono on stdout
+           "PORT": setting(env, "PORT", "8178")}
+    if not cfg["TYPE_CMD"]:
+        cfg["TYPE_CMD"] = shlex.split(DEFAULT_TYPE_CMD)
+    if not cfg["PORT"].isdigit():
+        _config_errors.append(f"HOTSCRIBE_PORT={cfg['PORT']!r} is not a number, using 8178")
+        cfg["PORT"] = "8178"
+    for name, (default, minimum) in NUMBERS.items():
+        raw = setting(env, name)
+        try:
+            value = float(raw) if raw else default
+            if not value >= minimum:
+                raise ValueError
+        except ValueError:
+            _config_errors.append(f"HOTSCRIBE_{name}={raw!r} is not a number >= {minimum}, using {default}")
+            value = default
+        cfg[name] = value
+    return cfg
+
+
+CFG = load_config(os.environ)
+STEP, PAUSE, MAX_SEG, SPEECH_RMS = CFG["STEP"], CFG["PAUSE"], CFG["MAX_SEG"], CFG["SPEECH_RMS"]
+SERVER = f"http://127.0.0.1:{CFG['PORT']}"
 RUN = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-LOG = os.path.join(RUN, "g4-dictate", "log")
+LOG = os.path.join(RUN, "hotscribe", "log")
 HALLUCINATIONS = {"", "[blank_audio]", "(silence)", "[silence]", "thank you.", "thanks for watching!",
                   "you", "thank you", "bye.", "(music)", "[music]"}
 
-os.makedirs(os.path.dirname(LOG), exist_ok=True)
-os.environ.setdefault("YDOTOOL_SOCKET", os.path.join(RUN, ".ydotool_socket"))
+os.makedirs(os.path.dirname(LOG), mode=0o700, exist_ok=True)
+if "YDOTOOL_SOCKET" not in os.environ and os.path.exists(os.path.join(RUN, ".ydotool_socket")):
+    os.environ["YDOTOOL_SOCKET"] = os.path.join(RUN, ".ydotool_socket")
 
 
-def log(msg):
+def log(msg, error=False):
     with open(LOG, "a") as f:
         f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+    if error:
+        print(msg, file=sys.stderr)   # also shows up in `journalctl --user -u hotscribe`
 
 
-def mic_source():
-    out = subprocess.run(["pactl", "list", "sources"], capture_output=True, text=True).stdout
-    name = None
-    for line in out.splitlines():
-        if line.startswith("\tName: "):
-            name = line[7:]
-        elif line.startswith("\tDescription: ") and line[14:] == MIC_DESC:
-            return name
-    return None
+def pactl(*args):
+    try:
+        return subprocess.run(["pactl", *args], capture_output=True, text=True).stdout
+    except OSError:
+        return ""
 
 
-def server_ready(timeout=3.0):
+def pactl_json(*args):
+    try:
+        return json.loads(pactl("-f", "json", *args) or "[]")
+    except ValueError:
+        return []
+
+
+def mic_source(desc):
+    """PipeWire source to record: the one whose description (or name) is desc, else the default source."""
+    if desc:
+        for src in pactl_json("list", "sources"):
+            if desc in (src.get("description"), src.get("name")):
+                return src["name"]
+        return None
+    name = pactl("get-default-source").strip()
+    if not name:
+        info = pactl_json("info")
+        name = info.get("default_source_name", "") if isinstance(info, dict) else ""
+    return name or None
+
+
+def server_ready(timeout=20.0):
+    # Audio is buffered meanwhile; a cold model load on a slow disk or CPU build can take seconds
     end = time.time() + timeout
     while time.time() < end:
         try:
@@ -65,26 +130,30 @@ def transcribe(pcm: bytes, prompt: str) -> str:
     parts.append(f"--{b}--\r\n".encode())
     req = urllib.request.Request(SERVER + "/inference", data=b"".join(parts),
                                  headers={"Content-Type": f"multipart/form-data; boundary={b}"})
-    text = json.loads(urllib.request.urlopen(req, timeout=15).read()).get("text", "")
+    # Generous timeout: a long phrase on a CPU-only build can take a while
+    text = json.loads(urllib.request.urlopen(req, timeout=60).read()).get("text", "")
     text = " ".join(text.split())
     return "" if text.lower() in HALLUCINATIONS else text
 
 
 # --- mute other apps (Discord etc.) listening to the mic while dictating ---
-MUTED_FILE = os.path.join(RUN, "g4-dictate", "muted.json")
-OWN_NODE = "g4-dictate"
+MUTED_FILE = os.path.join(RUN, "hotscribe", "muted.json")
+OWN_NODE = "hotscribe"
+
+
+def read_muted():
+    try:
+        with open(MUTED_FILE) as f:
+            return set(json.load(f))
+    except (OSError, ValueError):
+        return set()
 
 
 def mute_others(src):
     """Mute every app stream recording from src except ours; remember what we muted."""
-    try:
-        muted = set(json.load(open(MUTED_FILE)))
-    except Exception:
-        muted = set()
-    out = subprocess.run(["pactl", "-f", "json", "list", "source-outputs"], capture_output=True, text=True).stdout
-    srcs = subprocess.run(["pactl", "-f", "json", "list", "sources"], capture_output=True, text=True).stdout
-    src_idx = next((x["index"] for x in json.loads(srcs) if x["name"] == src), None)
-    for o in json.loads(out or "[]"):
+    muted = read_muted()
+    src_idx = next((x["index"] for x in pactl_json("list", "sources") if x["name"] == src), None)
+    for o in pactl_json("list", "source-outputs"):
         if o["source"] != src_idx or o["mute"] or o["properties"].get("node.name") == OWN_NODE:
             continue
         subprocess.run(["pactl", "set-source-output-mute", str(o["index"]), "1"])
@@ -96,10 +165,9 @@ def mute_others(src):
 
 def unmute_others():
     """Undo mute_others(). Also run by systemd ExecStopPost, so it happens even after a crash."""
-    try:
-        muted = json.load(open(MUTED_FILE))
-    except Exception:
+    if not os.path.exists(MUTED_FILE):
         return
+    muted = sorted(read_muted())
     for i in muted:
         subprocess.run(["pactl", "set-source-output-mute", str(i), "0"], stderr=subprocess.DEVNULL)
     os.remove(MUTED_FILE)
@@ -130,9 +198,14 @@ class Dictation:
         s = " ".join(words)
         if self.any_typed:
             s = " " + s
-        subprocess.run(["ydotool", "type", "--key-delay", "3", "--", s], stderr=subprocess.DEVNULL)
+        try:
+            subprocess.run(CFG["TYPE_CMD"] + [s], stderr=subprocess.DEVNULL)
+        except OSError as e:
+            log(f"type command {CFG['TYPE_CMD'][0]!r} failed: {e}", error=True)
+            return
         self.any_typed = True
-        log("typed: " + s.strip())
+        # Dictated text only goes to the log in debug mode
+        log("typed: " + s.strip() if CFG["DEBUG"] else f"typed {len(words)} word(s)")
 
     def step(self, final=False):
         with self.lock:
@@ -142,7 +215,7 @@ class Dictation:
             return len(pcm)
         try:
             words = transcribe(pcm, self.context).split()
-            if os.environ.get("G4_DEBUG"):
+            if CFG["DEBUG"]:
                 log(f"  hyp{'(final)' if final else ''} {len(pcm)/RATE/2:.1f}s: {' '.join(words)}")
         except Exception as e:
             log(f"transcribe error: {e}")
@@ -198,16 +271,24 @@ class Dictation:
 
 
 def main():
-    test_cmd = os.environ.get("G4_TEST_AUDIO_CMD")   # testing: raw s16 16 kHz mono on stdout
-    src = "test" if test_cmd else mic_source()
+    for err in _config_errors:
+        log(err, error=True)
+    test_cmd = CFG["TEST_AUDIO_CMD"]
+    src = "test" if test_cmd else mic_source(CFG["MIC_DESC"])
     if not src:
-        log(f"source '{MIC_DESC}' not found")
+        log(f"mic source '{CFG['MIC_DESC']}' not found (see `pactl list sources short`)" if CFG["MIC_DESC"]
+            else "no default mic source found (is PipeWire running?)", error=True)
         return 1
     if not test_cmd:
         mute_others(src)
-    cmd = test_cmd.split() if test_cmd else [
+    cmd = shlex.split(test_cmd) if test_cmd else [
         "pw-record", "--raw", "-P", f"{{ node.name = {OWN_NODE} application.name = {OWN_NODE} }}", "--target", src, "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
-    rec = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    try:
+        rec = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    except OSError as e:
+        log(f"can't start the recorder {cmd[0]!r}: {e}", error=True)
+        unmute_others()
+        return 1
     d = Dictation()
     stopping = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())
@@ -228,11 +309,17 @@ def main():
     threading.Thread(target=reader, daemon=True).start()
     ready = server_ready()
     if not ready:
-        log("whisper-server not reachable")
+        log("whisper-server not reachable (see `journalctl --user -u hotscribe-server`)", error=True)
 
     while not stopping.is_set():
         stopping.wait(STEP)
         if stopping.is_set() or not ready:
+            break
+        if d.done.is_set():
+            # The recorder exited (end of test audio, or pw-record died): finish up
+            # instead of re-transcribing the same audio until the time limit
+            if not test_cmd:
+                log("recorder exited", error=True)
             break
         if not test_cmd:
             mute_others(src)        # catches apps that start listening mid-hold

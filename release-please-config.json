@@ -5,7 +5,7 @@
   "packages": {
     ".": {
       "release-type": "simple",
-      "package-name": "g4-dictate",
+      "package-name": "hotscribe",
       "changelog-path": "CHANGELOG.md"
     }
   }
