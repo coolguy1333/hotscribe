@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.1](https://github.com/coolguy1333/hotscribe/compare/v1.2.0...v1.2.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* point repo links at coolguy1333/hotscribe ([e484a3a](https://github.com/coolguy1333/hotscribe/commit/e484a3ae4e7fe58864fa19f20cbfecfa4c6db651))
+* point repo links at coolguy1333/hotscribe ([ce2e09e](https://github.com/coolguy1333/hotscribe/commit/ce2e09eb459cc328febdfc7a293522bc70c3517e))
+
 ## [1.2.0](https://github.com/coolguy1333/g4-dictate/compare/v1.1.0...v1.2.0) (2026-11-30)
 
 
