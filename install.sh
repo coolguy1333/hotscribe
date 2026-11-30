@@ -1,44 +1,389 @@
 #!/usr/bin/env bash
-# Sets up G4 push-to-talk dictation for the current user. Safe to re-run.
-#   - builds whisper.cpp's server with Vulkan in $WHISPER_DIR (default ~/src/whisper.cpp)
-#   - downloads the large-v3-turbo q5_0 model
-#   - symlinks bin/ into ~/.local/bin and systemd/ into ~/.config/systemd/user
-#   - enables ydotool.service (needs the ydotool package and the user in the `input` group)
-# The gkeybind side (patched daemon plus config) needs root; see README.md.
+# hotscribe installer, for the current user. Safe to re-run. It never runs sudo:
+# when something needs root it prints the command for you to run.
+#
+#   ./install.sh                 build whisper.cpp (Vulkan), download the model, link
+#                                the scripts and systemd user units, write config.env
+#   ./install.sh --cpu           CPU-only whisper.cpp build, for machines without a supported GPU
+#   ./install.sh --cuda          CUDA build (NVIDIA, needs nvcc)
+#   ./install.sh --vulkan        Vulkan build (the default for a first install)
+#   ./install.sh --gkeybind      also build gkeybind with the key-release patch (Logitech G-keys)
+#   ./install.sh --print-gkeybind  print the gkeybind.yml lines for this user
+#   ./install.sh --uninstall     remove the links and units this script made
+#
+# Paths: config in ~/.config/hotscribe/config.env, whisper.cpp in
+# ~/.local/share/hotscribe/whisper.cpp (override with WHISPER_DIR=...), models in
+# ~/.local/share/whisper.
 set -euo pipefail
 
-REPO=$(cd "$(dirname "$0")" && pwd)
-WHISPER_DIR=${WHISPER_DIR:-$HOME/src/whisper.cpp}
-SPIRV_PREFIX=$HOME/.local/opt/spirv-headers
+REPO=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+CONFIG_DIR=$HOME/.config/hotscribe
+CONFIG=$CONFIG_DIR/config.env
+BIN_DIR=$HOME/.local/bin
+UNIT_DIR=$HOME/.config/systemd/user
+APP_DATA=$HOME/.local/share/hotscribe
 MODEL_DIR=$HOME/.local/share/whisper
-MODEL=ggml-large-v3-turbo-q5_0.bin
+SERVER_LINK=$APP_DATA/whisper-server
+LEGACY_WHISPER_DIR=$HOME/src/whisper.cpp       # where g4-dictate 1.0 built it
+WHISPER_REF=${WHISPER_REF:-v1.9.6}
+SPIRV_REF=vulkan-sdk-1.4.363.0
+GKEYBIND_REF=f68105060c21bbd478f2185688022e584ecd4545
 
-for cmd in git cmake pw-record pactl ydotool curl python3; do
-  command -v "$cmd" >/dev/null || { echo "missing: $cmd" >&2; exit 1; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; }
+say()  { printf '%s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+backend='' gkeybind=0 mode=install
+for arg in "$@"; do
+  case $arg in
+    --cpu|--cuda|--vulkan) [[ -z $backend ]] || die "pick one of --cpu, --cuda, --vulkan"; backend=${arg#--} ;;
+    --gkeybind) gkeybind=1 ;;
+    --print-gkeybind) mode=print-gkeybind ;;
+    --uninstall) mode=uninstall ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
 done
+USER=${USER:-$(id -un)}
+[[ $EUID -ne 0 ]] || die "run this as your normal user, not root; it sets up systemd user units"
 
-if [[ ! -x $WHISPER_DIR/build/bin/whisper-server ]]; then
-  [[ -d $WHISPER_DIR ]] || git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git "$WHISPER_DIR"
-  if [[ ! -d $SPIRV_PREFIX ]]; then
-    tmp=$(mktemp -d)
-    git clone --depth 1 -q https://github.com/KhronosGroup/SPIRV-Headers.git "$tmp/spirv"
-    cmake -S "$tmp/spirv" -B "$tmp/spirv/build" -DCMAKE_INSTALL_PREFIX="$SPIRV_PREFIX" -DSPIRV_HEADERS_ENABLE_TESTS=OFF >/dev/null
-    cmake --install "$tmp/spirv/build" >/dev/null
-    rm -rf "$tmp"
+# --- config.env helpers ----------------------------------------------------------
+
+# Value of KEY in config.env (last one wins, surrounding quotes removed). Parsed, never sourced.
+cfg_get() {
+  [[ -f $CONFIG ]] || return 0
+  local line
+  line=$(grep -E "^[[:space:]]*$1=" "$CONFIG" | tail -n 1) || return 0
+  line=${line#*=}
+  if [[ $line == \"*\" || $line == \'*\' ]]; then line=${line:1:${#line}-2}; fi
+  printf '%s' "$line"
+}
+
+legacy_install() { [[ -L $UNIT_DIR/g4-stream.service || -e $UNIT_DIR/g4-stream.service ]]; }
+
+write_config() {
+  [[ -f $CONFIG ]] && return 0
+  local mic='' threads='' gpu='' note=''
+  if legacy_install; then
+    # Keep a g4-dictate 1.0 setup working exactly as before
+    mic='"Mic (mic)"' threads=8 gpu=0
+    note=$'\n# Mic, threads and GPU below keep the values g4-dictate 1.0 had built in.\n'
   fi
-  cmake -S "$WHISPER_DIR" -B "$WHISPER_DIR/build" -DGGML_VULKAN=1 -DGGML_CCACHE=OFF \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$SPIRV_PREFIX"
-  cmake --build "$WHISPER_DIR/build" -j "$(nproc)" --target whisper-server
-fi
+  mkdir -p "$CONFIG_DIR"
+  cat > "$CONFIG" <<EOF
+# hotscribe settings, read by hotscribe.service and hotscribe-server.service.
+# Changes apply from the next dictation; nothing to restart. Re-run install.sh
+# after changing HOTSCRIBE_MODEL so the model gets downloaded.
+# Format: KEY=value, one per line. Put "double quotes" around values with spaces.
+# No comments at the end of a line. An empty value means the default.
+$note
+# Microphone: a PipeWire source description (as shown in your sound settings) or
+# name (see: pactl list sources short). Empty = the system's default source.
+HOTSCRIBE_MIC_DESC=$mic
 
-mkdir -p "$MODEL_DIR"
-[[ -f $MODEL_DIR/$MODEL ]] || curl -fL -o "$MODEL_DIR/$MODEL" \
-  "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$MODEL"
+# Spoken language: en, de, fr, es, ... or auto to detect it. Models ending in .en only do English.
+HOTSCRIBE_LANGUAGE=en
 
-mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
-for f in "$REPO"/bin/*; do ln -sfn "$f" "$HOME/.local/bin/$(basename "$f")"; done
-for f in "$REPO"/systemd/*.service; do ln -sfn "$f" "$HOME/.config/systemd/user/$(basename "$f")"; done
-systemctl --user daemon-reload
-systemctl --user enable --now ydotool.service
+# Whisper model, stored as ~/.local/share/whisper/ggml-<model>.bin.
+# large-v3-turbo-q5_0 is the most accurate (about 550 MB, under 1 GB of VRAM).
+# For weaker GPUs or CPU-only: small-q5_1, base.en or tiny.en.
+HOTSCRIBE_MODEL=large-v3-turbo-q5_0
 
-echo "Done. Next: patch and install gkeybind, then add the G4 bindings (see README.md)."
+# CPU threads for whisper. Empty = half of the CPU threads.
+HOTSCRIBE_THREADS=$threads
+
+# Local port for whisper-server. It only listens on 127.0.0.1.
+HOTSCRIBE_PORT=8178
+
+# GPU index for Vulkan or CUDA if you have more than one. Empty = the first GPU.
+HOTSCRIBE_GPU_DEVICE=$gpu
+
+# Typing command; the text is added as the last argument. Empty = ydotool.
+# Examples: HOTSCRIBE_TYPE_CMD=wtype   HOTSCRIBE_TYPE_CMD="xdotool type --delay 3 --"
+HOTSCRIBE_TYPE_CMD=
+
+# Seconds between re-transcriptions, silence that ends a phrase, and the longest phrase.
+HOTSCRIBE_STEP=0.4
+HOTSCRIBE_PAUSE=0.6
+HOTSCRIBE_MAX_SEG=25
+# Loudness that counts as speech. Raise it if background noise keeps phrases open.
+HOTSCRIBE_SPEECH_RMS=150
+
+# 1 = log every hypothesis and the typed text to \$XDG_RUNTIME_DIR/hotscribe/log
+HOTSCRIBE_DEBUG=
+EOF
+  say "wrote $CONFIG"
+}
+
+# --- packages ----------------------------------------------------------------------
+
+distro() {
+  # shellcheck disable=SC1091
+  ( . /etc/os-release 2>/dev/null
+    for id in ${ID:-} ${ID_LIKE:-}; do
+      case $id in
+        arch|manjaro|endeavouros|cachyos) echo arch; exit ;;
+        debian|ubuntu|linuxmint|pop) echo debian; exit ;;
+        fedora|rhel|centos|nobara) echo fedora; exit ;;
+      esac
+    done
+    echo unknown )
+}
+
+# Package that provides a command (or a pseudo-name like vulkan-dev) on each distro
+pkg() {
+  local d=$1 c=$2
+  case $d:$c in
+    *:git|*:cmake|*:curl|*:ydotool|*:make) echo "$c" ;;
+    arch:c++) echo gcc ;;        debian:c++) echo g++ ;;               fedora:c++) echo gcc-c++ ;;
+    arch:python3) echo python ;; *:python3) echo python3 ;;
+    arch:pw-record) echo pipewire ;; debian:pw-record) echo pipewire-bin ;; fedora:pw-record) echo pipewire-utils ;;
+    arch:pactl) echo libpulse ;;  *:pactl) echo pulseaudio-utils ;;
+    arch:glslc) echo shaderc ;;   *:glslc) echo glslc ;;
+    arch:vulkan-dev) echo "vulkan-headers vulkan-icd-loader" ;;
+    debian:vulkan-dev) echo libvulkan-dev ;;
+    fedora:vulkan-dev) echo "vulkan-headers vulkan-loader-devel" ;;
+    arch:nvcc) echo cuda ;;       debian:nvcc) echo nvidia-cuda-toolkit ;; fedora:nvcc) echo cuda ;;
+    arch:crystal|arch:shards) echo "$c" ;;
+    *:crystal|*:shards) echo "" ;;   # not in the distro repos: see crystal-lang.org/install
+    *) echo "$c" ;;
+  esac
+}
+
+check_deps() {
+  local missing=() c d p pkgs=()
+  for c in "$@"; do
+    case $c in
+      vulkan-dev) [[ -e /usr/include/vulkan/vulkan.h ]] || missing+=("$c") ;;
+      *) command -v "$c" >/dev/null || missing+=("$c") ;;
+    esac
+  done
+  ((${#missing[@]})) || return 0
+  d=$(distro)
+  say "Missing: ${missing[*]}" >&2
+  for c in "${missing[@]}"; do
+    for p in $(pkg "$d" "$c"); do [[ " ${pkgs[*]} " == *" $p "* ]] || pkgs+=("$p"); done
+  done
+  if ((${#pkgs[@]})); then
+    case $d in
+      arch)   say "Install with:  sudo pacman -S --needed ${pkgs[*]}" >&2 ;;
+      debian) say "Install with:  sudo apt install ${pkgs[*]}" >&2 ;;
+      fedora) say "Install with:  sudo dnf install ${pkgs[*]}" >&2 ;;
+      *)      say "Install these with your package manager: ${pkgs[*]}" >&2 ;;
+    esac
+  fi
+  [[ " ${missing[*]} " != *" crystal "* || $d == arch ]] || say "Crystal and shards: https://crystal-lang.org/install/" >&2
+  [[ " ${missing[*]} " != *" nvcc "* ]] || say "CUDA on Fedora comes from NVIDIA's repo: https://developer.nvidia.com/cuda-downloads" >&2
+  exit 1
+}
+
+# --- whisper.cpp -------------------------------------------------------------------
+
+whisper_dir() {
+  if [[ -n ${WHISPER_DIR:-} ]]; then echo "$WHISPER_DIR"
+  elif [[ -x $LEGACY_WHISPER_DIR/build/bin/whisper-server ]]; then echo "$LEGACY_WHISPER_DIR"
+  else echo "$APP_DATA/whisper.cpp"; fi
+}
+
+build_whisper() {
+  local backend=$1 dir build flags=() server
+  dir=$(whisper_dir)
+  case $backend in
+    vulkan) build=build ;;          # the 1.0 location, so an existing Vulkan build is reused
+    cpu)    build='build-cpu' ;;
+    cuda)   build='build-cuda' ;;
+  esac
+  server=$dir/$build/bin/whisper-server
+  if [[ ! -x $server ]]; then
+    local deps=(git cmake c++)
+    [[ $backend != vulkan ]] || deps+=(glslc vulkan-dev)
+    [[ $backend != cuda ]] || deps+=(nvcc)
+    check_deps "${deps[@]}"
+    [[ -d $dir ]] || git clone --depth 1 --branch "$WHISPER_REF" https://github.com/ggml-org/whisper.cpp.git "$dir"
+    case $backend in
+      vulkan)
+        local spirv=$APP_DATA/spirv-headers
+        if [[ ! -d $spirv ]]; then
+          local tmp; tmp=$(mktemp -d)
+          git clone --depth 1 --branch "$SPIRV_REF" -q https://github.com/KhronosGroup/SPIRV-Headers.git "$tmp/spirv"
+          cmake -S "$tmp/spirv" -B "$tmp/spirv/build" -DCMAKE_INSTALL_PREFIX="$spirv" -DSPIRV_HEADERS_ENABLE_TESTS=OFF >/dev/null
+          cmake --install "$tmp/spirv/build" >/dev/null
+          rm -rf "$tmp"
+        fi
+        flags=(-DGGML_VULKAN=1 -DCMAKE_PREFIX_PATH="$spirv") ;;
+      cuda) flags=(-DGGML_CUDA=1) ;;
+    esac
+    say "building whisper.cpp ($backend) in $dir/$build"
+    cmake -S "$dir" -B "$dir/$build" -DGGML_CCACHE=OFF -DCMAKE_BUILD_TYPE=Release "${flags[@]}"
+    cmake --build "$dir/$build" -j "$(nproc)" --target whisper-server
+  fi
+  mkdir -p "$APP_DATA"
+  ln -sfn "$server" "$SERVER_LINK"
+  say "whisper-server ($backend): $server"
+}
+
+setup_whisper() {
+  if [[ -n $backend ]]; then build_whisper "$backend"
+  elif [[ -x $SERVER_LINK ]]; then say "whisper-server: $(readlink -f "$SERVER_LINK") (pass --cpu, --cuda or --vulkan to change)"
+  else build_whisper vulkan; fi
+}
+
+download_model() {
+  local file model
+  file=$(cfg_get HOTSCRIBE_MODEL_FILE)
+  if [[ -n $file ]]; then
+    [[ -f $file ]] || warn "HOTSCRIBE_MODEL_FILE=$file does not exist"
+    return 0
+  fi
+  model=$(cfg_get HOTSCRIBE_MODEL)
+  model=${model:-large-v3-turbo-q5_0}
+  [[ $model =~ ^[A-Za-z0-9._-]+$ && $model != *..* ]] || die "HOTSCRIBE_MODEL=$model is not a valid model name"
+  file=$MODEL_DIR/ggml-$model.bin
+  if [[ ! -f $file ]]; then
+    mkdir -p "$MODEL_DIR"
+    say "downloading ggml-$model.bin"
+    # To a temporary name first, so an interrupted download is never mistaken for the model
+    curl -fL --retry 3 -o "$file.part" "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-$model.bin" \
+      || { rm -f "$file.part"; die "download failed; check HOTSCRIBE_MODEL (names: https://huggingface.co/ggerganov/whisper.cpp/tree/main)"; }
+    mv "$file.part" "$file"
+  fi
+  say "model: $file"
+}
+
+# --- links and units ---------------------------------------------------------------
+
+# Links g4-dictate 1.0 made, which its renamed files leave dangling
+remove_legacy_links() {
+  local link target
+  for link in "$BIN_DIR/g4-stream" "$UNIT_DIR/g4-stream.service" "$UNIT_DIR/whisper-server.service"; do
+    [[ -L $link ]] || continue
+    target=$(readlink "$link")
+    case $target in
+      */bin/g4-stream|*/systemd/g4-stream.service|*/systemd/whisper-server.service)
+        # whisper-server.service is a common name: only remove ours (in this repo, or dangling)
+        if [[ $target == "$REPO"/* || ! -e $link ]]; then
+          [[ $link != *.service ]] || systemctl --user stop "$(basename "$link")" 2>/dev/null || true
+          rm -f "$link"
+          say "removed old link $link"
+        fi ;;
+    esac
+  done
+}
+
+link_files() {
+  local f
+  mkdir -p "$BIN_DIR" "$UNIT_DIR"
+  for f in "$REPO"/bin/*; do
+    [[ -f $f && -x $f ]] || continue
+    ln -sfn "$f" "$BIN_DIR/$(basename "$f")"
+  done
+  for f in "$REPO"/systemd/*.service; do ln -sfn "$f" "$UNIT_DIR/$(basename "$f")"; done
+  systemctl --user daemon-reload
+  say "linked bin/ into $BIN_DIR and systemd/ into $UNIT_DIR"
+  case :$PATH: in *:"$BIN_DIR":*) ;; *) warn "$BIN_DIR is not in PATH; use the full path in hotkeys" ;; esac
+}
+
+check_typing() {
+  local cmd
+  cmd=$(cfg_get HOTSCRIBE_TYPE_CMD)
+  if [[ -n $cmd && $cmd != ydotool* ]]; then
+    command -v "${cmd%% *}" >/dev/null || warn "typing command '${cmd%% *}' (HOTSCRIBE_TYPE_CMD) not found"
+    return 0
+  fi
+  check_deps ydotool
+  if systemctl --user cat ydotool.service >/dev/null 2>&1; then
+    systemctl --user enable --now ydotool.service
+  else
+    warn "no ydotool.service user unit found; ydotoold must be running for typing (see README: Nothing types)"
+  fi
+  if ! id -nG "$USER" 2>/dev/null | grep -qw input; then
+    warn "$USER is not in the input group, which ydotool needs. Fix: sudo usermod -aG input $USER  (then log out and back in)"
+  elif ! id -nG | grep -qw input; then
+    warn "you were added to the input group but this session predates it; log out and back in"
+  elif [[ -e /dev/uinput && ! -w /dev/uinput ]]; then
+    warn "/dev/uinput is not writable by the input group. Fix:"
+    warn "  echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\"' | sudo tee /etc/udev/rules.d/60-hotscribe-uinput.rules"
+    warn "  sudo udevadm control --reload && sudo udevadm trigger --name-match=uinput"
+  fi
+}
+
+# --- gkeybind ----------------------------------------------------------------------
+
+print_gkeybind() {
+  local uid prefix
+  uid=$(id -u)
+  prefix="runuser -u $USER -- env HOME=$HOME XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus $BIN_DIR/hotscribe"
+  cat <<EOF
+# hotscribe entries for /etc/gkeybind.yml (G4 here; use g1..g9 for another key).
+# gkeybind runs as root, so the commands switch to $USER and point at your session.
+actions:
+  g4:
+    - command: $prefix start
+  g4_release:
+    - command: $prefix stop
+EOF
+}
+
+build_gkeybind() {
+  local dir=$APP_DATA/gkeybind
+  check_deps git make crystal shards
+  [[ -d $dir/.git ]] || git clone -q https://github.com/nickbclifford/gkeybind "$dir"
+  git -C "$dir" checkout -q "$GKEYBIND_REF"
+  if git -C "$dir" apply --check "$REPO/gkeybind/release-actions.patch" 2>/dev/null; then
+    git -C "$dir" apply "$REPO/gkeybind/release-actions.patch"
+  elif ! git -C "$dir" apply --reverse --check "$REPO/gkeybind/release-actions.patch" 2>/dev/null; then
+    die "gkeybind/release-actions.patch does not apply to $dir"
+  fi
+  make -C "$dir" || die "gkeybind build failed; it also needs libkeyleds, libevdev and libxkbcommon (see its README)"
+  say ""
+  say "gkeybind built. Install it (as root) and add the bindings:"
+  say "  sudo install -m755 $dir/bin/gkeybind /usr/bin/gkeybind"
+  [[ -e /usr/lib/systemd/system/gkeybind.service || -e /etc/systemd/system/gkeybind.service ]] ||
+    say "  sudo install -m644 $dir/gkeybind.service /etc/systemd/system/gkeybind.service && sudo systemctl enable gkeybind"
+  say "  # merge the lines below into /etc/gkeybind.yml, then: sudo systemctl restart gkeybind"
+  say ""
+  print_gkeybind
+}
+
+# --- uninstall ---------------------------------------------------------------------
+
+uninstall() {
+  local f link
+  systemctl --user stop hotscribe.service hotscribe-server.service 2>/dev/null || true
+  for f in "$REPO"/bin/* "$REPO"/systemd/*.service; do
+    case $f in */systemd/*) link=$UNIT_DIR/$(basename "$f") ;; *) link=$BIN_DIR/$(basename "$f") ;; esac
+    if [[ -L $link && $(readlink "$link") == "$f" ]]; then rm -f "$link"; say "removed $link"; fi
+  done
+  remove_legacy_links
+  if [[ -L $SERVER_LINK ]]; then rm -f "$SERVER_LINK"; say "removed $SERVER_LINK"; fi
+  systemctl --user daemon-reload
+  say ""
+  say "Left in place (delete them yourself if you want):"
+  say "  config:       $CONFIG_DIR"
+  say "  models:       $MODEL_DIR"
+  say "  whisper.cpp:  $(whisper_dir)"
+  [[ ! -d $APP_DATA ]] || say "  build data:   $APP_DATA"
+  say "  ydotool.service is still enabled: systemctl --user disable --now ydotool.service"
+  say "  and remove the hotkey you set up (gkeybind.yml, desktop shortcut, ...)."
+}
+
+# --- main --------------------------------------------------------------------------
+
+case $mode in
+  print-gkeybind) print_gkeybind; exit 0 ;;
+  uninstall) uninstall; exit 0 ;;
+esac
+
+check_deps curl python3 pw-record pactl
+write_config
+setup_whisper
+download_model
+remove_legacy_links
+link_files
+check_typing
+if ((gkeybind)); then build_gkeybind; fi
+
+say ""
+say "Done. Bind a hotkey to '$BIN_DIR/hotscribe start' (press) and 'stop' (release),"
+say "or to 'hotscribe toggle' for press-only shortcuts. See README.md: Choosing a hotkey."

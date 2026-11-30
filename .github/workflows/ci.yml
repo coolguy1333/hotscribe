@@ -16,6 +16,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
-      - run: python3 -m py_compile bin/g4-stream
+      - run: python3 -m py_compile bin/hotscribe-stream
       - run: python3 -m unittest discover -s tests -v
-      - run: shellcheck bin/g4-dictate install.sh
+      - run: shellcheck bin/hotscribe bin/hotscribe-server bin/g4-dictate install.sh

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Runs whisper.cpp's server with the settings from ~/.config/hotscribe/config.env.
+# Started by hotscribe-server.service; install.sh links the whisper-server it built
+# to ~/.local/share/hotscribe/whisper-server.
+set -euo pipefail
+
+data=$HOME/.local/share
+server=${HOTSCRIBE_WHISPER_SERVER:-$data/hotscribe/whisper-server}
+model=${HOTSCRIBE_MODEL:-large-v3-turbo-q5_0}
+model_file=${HOTSCRIBE_MODEL_FILE:-$data/whisper/ggml-$model.bin}
+port=${HOTSCRIBE_PORT:-8178}
+language=${HOTSCRIBE_LANGUAGE:-en}
+threads=${HOTSCRIBE_THREADS:-}
+if [[ -z $threads ]]; then
+  threads=$(( $(nproc) / 2 ))
+  (( threads >= 1 )) || threads=1
+fi
+
+die() { echo "hotscribe-server: $*" >&2; exit 1; }
+[[ -x $server ]] || die "whisper-server not found at $server; run install.sh"
+[[ -f $model_file ]] || die "model not found at $model_file; run install.sh to download it"
+[[ $port =~ ^[0-9]+$ ]] || die "HOTSCRIBE_PORT must be a number, got '$port'"
+[[ $threads =~ ^[0-9]+$ ]] || die "HOTSCRIBE_THREADS must be a number, got '$threads'"
+
+if [[ -n ${HOTSCRIBE_GPU_DEVICE:-} ]]; then
+  export GGML_VK_VISIBLE_DEVICES=$HOTSCRIBE_GPU_DEVICE CUDA_VISIBLE_DEVICES=$HOTSCRIBE_GPU_DEVICE
+fi
+
+exec "$server" --host 127.0.0.1 --port "$port" -m "$model_file" -l "$language" -t "$threads" --no-timestamps

@@ -1,8 +1,10 @@
-# G4 entries for /etc/gkeybind.yml. gkeybind runs as root, so the commands
-# switch to your user and point at your session's runtime dir and D-Bus.
-# Replace USER and 1000 (your uid) with your own.
+# hotscribe entries for /etc/gkeybind.yml (push-to-talk on G4; needs release-actions.patch).
+# gkeybind runs as root, so the commands switch to your user and point at your
+# session's runtime dir and D-Bus. `./install.sh --print-gkeybind` prints these
+# lines with your user name, home and uid filled in; otherwise replace USER and
+# 1000 (your uid, from `id -u`) yourself.
 actions:
   g4:
-    - command: runuser -u USER -- env HOME=/home/USER XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /home/USER/.local/bin/g4-dictate start
+    - command: runuser -u USER -- env HOME=/home/USER XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /home/USER/.local/bin/hotscribe start
   g4_release:
-    - command: runuser -u USER -- env HOME=/home/USER XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /home/USER/.local/bin/g4-dictate stop
+    - command: runuser -u USER -- env HOME=/home/USER XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /home/USER/.local/bin/hotscribe stop
