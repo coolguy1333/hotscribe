@@ -237,6 +237,34 @@ class TypeCommandTests(unittest.TestCase):
     def test_nothing_to_type(self):
         self.assertIsNone(self.typed({}, []))
 
+    def test_typer_runs_in_its_own_session(self):
+        # A stop signal for the streamer must not kill the typer between key-down and key-up
+        d = g4.Dictation()
+        with mock.patch.object(g4.subprocess, "run") as run:
+            d.type_words(["hi"])
+        self.assertTrue(run.call_args.kwargs.get("start_new_session"))
+
+
+class ReleaseKeysTests(unittest.TestCase):
+    def released(self, env):
+        with mock.patch.dict(g4.CFG, g4.load_config(env)), mock.patch.object(g4.subprocess, "run") as run:
+            g4.release_keys()
+        return run.call_args[0][0] if run.called else None
+
+    def test_releases_every_key_with_ydotool(self):
+        cmd = self.released({})
+        self.assertEqual(cmd[:4], ["ydotool", "key", "-d", "0"])
+        self.assertEqual(cmd[4:], [f"{k}:0" for k in range(1, 249)])
+        self.assertFalse(any(a.endswith(":1") for a in cmd))
+
+    def test_skipped_for_other_typers(self):
+        self.assertIsNone(self.released({"HOTSCRIBE_TYPE_CMD": "wtype"}))
+
+    def test_service_only_signals_the_main_process(self):
+        unit = read(os.path.join(HERE, "..", "systemd", "hotscribe.service"))
+        self.assertIn("KillMode=mixed", unit)
+        self.assertIn("hotscribe-stream --cleanup", unit)
+
 
 def read(path):
     with open(path) as f:

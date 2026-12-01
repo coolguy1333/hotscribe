@@ -8,9 +8,12 @@ After=hotscribe-server.service
 [Service]
 EnvironmentFile=-%h/.config/hotscribe/config.env
 ExecStart=%h/.local/bin/hotscribe-stream
-# Always unmute the other apps, even after a crash or timeout
-ExecStopPost=%h/.local/bin/hotscribe-stream --unmute
+# Always unmute the other apps and release any key left held, even after a crash or timeout
+ExecStopPost=%h/.local/bin/hotscribe-stream --cleanup
 # Stop (key release) sends SIGTERM -> types the remaining words, then exits.
+# Only the main process gets it: killing ydotool mid-word would leave a key held
+# down (it repeats forever) and cut the recorder off before the last word.
+KillMode=mixed
 # Long enough for the last phrase on a CPU-only build.
 TimeoutStopSec=30
 # Safety net if a key release (or the second toggle press) is ever missed
