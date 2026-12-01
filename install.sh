@@ -63,7 +63,14 @@ cfg_get() {
 legacy_install() { [[ -L $UNIT_DIR/g4-stream.service || -e $UNIT_DIR/g4-stream.service ]]; }
 
 write_config() {
-  [[ -f $CONFIG ]] && return 0
+  if [[ -f $CONFIG ]]; then
+    # 1.2 wrote the old 0.6 s default, which split sentences at every short hesitation
+    if grep -qx 'HOTSCRIBE_PAUSE=0.6' "$CONFIG"; then
+      sed -i 's/^HOTSCRIBE_PAUSE=0\.6$/HOTSCRIBE_PAUSE=1.0/' "$CONFIG"
+      say "updated HOTSCRIBE_PAUSE to the new default 1.0 in $CONFIG"
+    fi
+    return 0
+  fi
   local mic='' threads='' gpu='' note=''
   if legacy_install; then
     # Keep a g4-dictate 1.0 setup working exactly as before
@@ -105,7 +112,7 @@ HOTSCRIBE_TYPE_CMD=
 
 # Seconds between re-transcriptions, silence that ends a phrase, and the longest phrase.
 HOTSCRIBE_STEP=0.4
-HOTSCRIBE_PAUSE=0.6
+HOTSCRIBE_PAUSE=1.0
 HOTSCRIBE_MAX_SEG=25
 # Loudness that counts as speech. Raise it if background noise keeps phrases open.
 HOTSCRIBE_SPEECH_RMS=150

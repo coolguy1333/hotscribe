@@ -4,11 +4,12 @@
 Streams the mic, re-transcribes the current phrase every STEP seconds with the
 local whisper-server and types words as soon as two consecutive passes agree on
 them (so nothing ever has to be backspaced). A pause ends the phrase. On stop it
-types whatever is left; systemd then stops whisper-server.
+waits for the last word to trail off, types whatever is left; systemd then stops
+whisper-server.
 
 Settings come from the environment (~/.config/hotscribe/config.env via systemd).
 """
-import array, io, json, math, os, re, shlex, signal, subprocess, sys, threading, time, urllib.request, uuid, wave
+import array, difflib, io, json, math, os, re, shlex, signal, subprocess, sys, threading, time, urllib.request, uuid, wave
 
 RATE = 16000
 FRAME = 480                 # 30 ms
@@ -18,7 +19,7 @@ LEGACY = {"MIC_DESC": "G4_MIC_DESC", "TYPE_CMD": "G4_TYPE_CMD", "DEBUG": "G4_DEB
           "TEST_AUDIO_CMD": "G4_TEST_AUDIO_CMD"}
 NUMBERS = {                 # name: (default, minimum)
     "STEP": (0.4, 0.05),    # seconds between re-transcriptions
-    "PAUSE": (0.6, 0.1),    # silence that ends a phrase
+    "PAUSE": (1.0, 0.1),    # silence that ends a phrase
     "MAX_SEG": (25.0, 2.0), # force a phrase break before whisper's 30 s window
     "SPEECH_RMS": (150.0, 1.0),  # frame loudness (s16 RMS) that counts as speech
 }
@@ -59,6 +60,8 @@ def load_config(env):
 
 CFG = load_config(os.environ)
 STEP, PAUSE, MAX_SEG, SPEECH_RMS = CFG["STEP"], CFG["PAUSE"], CFG["MAX_SEG"], CFG["SPEECH_RMS"]
+LONG = 12.0                 # phrase length after which any breath ends it
+TAIL = 0.6                  # longest wait for the last word after the key is released
 SERVER = f"http://127.0.0.1:{CFG['PORT']}"
 RUN = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 LOG = os.path.join(RUN, "hotscribe", "log")
@@ -203,98 +206,218 @@ def norm(w):
     return re.sub(r"[^\w']", "", w.lower())
 
 
+TRAILING_PUNCT = re.compile(r"[.,!?;:…]+$")
+I_WORDS = {"i", "i'm", "i've", "i'll", "i'd"}
+
+
+def resume_index(typed, words):
+    """Index in words just after the part that was already typed.
+
+    Whisper sometimes rewrites earlier words between passes ("voice to text" ->
+    "voice-to-text"), so match the typed words up instead of trusting their count.
+    """
+    if not typed:
+        return 0
+    t, h = [norm(w) for w in typed], [norm(w) for w in words]
+    if h[:len(t)] == t:
+        return len(t)
+    blocks = [b for b in difflib.SequenceMatcher(None, t, h, autojunk=False).get_matching_blocks() if b.size]
+    if not blocks:
+        return min(len(t), len(h))
+    a, b, size = blocks[-1]
+    # Typed words after the last match were rewritten: skip as many letters of the hypothesis
+    return b + size + span(h[b + size:], letters(t[a + size:]))
+
+
+def covered(typed, words):
+    """How many typed words the hypothesis accounts for (the rest were typed from later audio)."""
+    t, h = [norm(w) for w in typed], [norm(w) for w in words]
+    blocks = [b for b in difflib.SequenceMatcher(None, t, h, autojunk=False).get_matching_blocks() if b.size]
+    if not blocks:
+        return min(len(t), len(h))
+    a, b, size = blocks[-1]
+    return a + size + span(t[a + size:], letters(h[b + size:]))
+
+
+def letters(words):
+    return sum(len(w.replace("'", "")) for w in words)
+
+
+def span(words, n):
+    """How many of words it takes to cover n letters."""
+    i = got = 0
+    while i < len(words) and got < n:
+        got += len(words[i].replace("'", ""))
+        i += 1
+    return i
+
+
+def frame_rms(chunk):
+    a = array.array("h")
+    a.frombytes(chunk[: len(chunk) // 2 * 2])
+    return math.sqrt(sum(x * x for x in a) / max(1, len(a)))
+
+
 class Dictation:
+    SETTLE = 0.3                 # quiet after the newest word before it counts as finished
+
     def __init__(self):
-        self.audio = bytearray()     # current phrase
+        self.audio = bytearray()     # current phrase, whole FRAMEs
+        self.levels = []             # RMS of each frame in audio
         self.lock = threading.Lock()
+        self.speech = False          # audio holds speech
         self.prev = []               # previous hypothesis (words)
-        self.typed = 0               # words of this phrase already typed
-        self.typed_words = []
-        self.rms_tail = []           # recent per-frame speech flags
+        self.typed_words = []        # words of this phrase already typed
+        self.held = False            # last typed word's punctuation not typed yet
+        self.open_end = False        # last phrase ended without punctuation
         self.any_typed = False
         self.context = ""            # recent text, fed back as prompt
-        self.speech = False
-        self.silent_frames = 0
         self.done = threading.Event()
 
-    def type_words(self, words):
-        if not words:
-            return
-        s = " ".join(words)
-        if self.any_typed:
-            s = " " + s
+    # --- audio side (reader thread) ---
+    def feed(self, chunk):
+        level = frame_rms(chunk)
+        with self.lock:
+            self.audio += chunk
+            self.levels.append(level)
+            if level > SPEECH_RMS:
+                self.speech = True
+            elif not self.speech and len(self.levels) * FRAME > RATE:
+                keep = int(0.5 * RATE / FRAME)      # only 0.5 s of leading silence
+                del self.audio[:-keep * FRAME * 2], self.levels[:-keep]
+
+    def quiet_tail(self, levels=None):
+        """Seconds of silence at the end of the audio."""
+        if levels is None:
+            with self.lock:
+                levels = list(self.levels)
+        n = 0
+        for level in reversed(levels):
+            if level > SPEECH_RMS:
+                break
+            n += 1
+        return n * FRAME / RATE
+
+    def phrase_over(self):
+        """(pause, too_long), from the audio as it is now."""
+        with self.lock:
+            levels, speech = list(self.levels), self.speech
+        length = len(levels) * FRAME / RATE
+        # Past LONG seconds a short breath is enough, so the forced split at MAX_SEG rarely happens
+        pause = PAUSE if length < LONG else min(PAUSE, self.SETTLE)
+        return speech and self.quiet_tail(levels) >= pause, length >= MAX_SEG
+
+    def split_point(self, levels):
+        """Frame to cut an over-long phrase at: the middle of its last real gap, else its quietest frame."""
+        best, run, start = None, 0, len(levels) // 2
+        for i in range(start, len(levels)):
+            run = run + 1 if levels[i] <= SPEECH_RMS else 0
+            if run and (best is None or run >= best[0]):
+                best = (run, i)
+        if best:
+            return best[1] - best[0] // 2 + 1
+        return min(range(start, len(levels)), key=levels.__getitem__) + 1
+
+    # --- typing ---
+    def type_text(self, s):
         try:
             # Own session: a Ctrl+C or stop signal for us must never kill it between a
             # key-down and its key-up, which leaves that key repeating
             subprocess.run(CFG["TYPE_CMD"] + [s], stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError as e:
             log(f"type command {CFG['TYPE_CMD'][0]!r} failed: {e}", error=True)
-            return
+            return False
         self.any_typed = True
         # Dictated text only goes to the log in debug mode
-        log("typed: " + s.strip() if CFG["DEBUG"] else f"typed {len(words)} word(s)")
+        log("typed: " + s.strip() if CFG["DEBUG"] else f"typed {len(s.split())} word(s)")
+        return True
 
-    def step(self, final=False):
-        with self.lock:
-            pcm = bytes(self.audio)
-            had_speech = self.speech
-        if not had_speech or len(pcm) < RATE * 2 * (0.3 if final else 1.0):
-            return len(pcm)
+    def type_words(self, words, hold=False, last=None):
+        """Type words after what's already there.
+
+        hold: keep back the punctuation after the last word; whisper often ends a
+        partial phrase with "." and then writes "," or nothing once more words come.
+        last: the newest hypothesis' version of the last typed word, for its punctuation.
+        """
+        s = ""
+        if self.held:
+            m = TRAILING_PUNCT.search(last if last is not None else self.typed_words[-1])
+            s = m.group() if m else ""
+            self.held = False
+        if words:
+            if self.open_end and not s and words[0][:1].isupper() and norm(words[0]) not in I_WORDS:
+                s = "."              # whisper left the last phrase open, but this one starts a sentence
+            self.open_end = False
+            text = " ".join(words)
+            self.held = hold and bool(TRAILING_PUNCT.search(text))
+            if self.held:
+                text = TRAILING_PUNCT.sub("", text)
+            s += (" " if self.any_typed or s else "") + text
+            self.typed_words += words
+        if s and not self.type_text(s):
+            self.held = False
+
+    def hypothesis(self, pcm, final=False):
         try:
             words = transcribe(pcm, self.context).split()
-            if CFG["DEBUG"]:
-                log(f"  hyp{'(final)' if final else ''} {len(pcm)/RATE/2:.1f}s: {' '.join(words)}")
         except Exception as e:
             log(f"transcribe error: {e}")
-            return len(pcm)
-        if final:
-            # Re-align: continue after the last typed word wherever it landed
-            start = self.typed
-            if self.typed:
-                last = norm(self.typed_words[-1])
-                hits = [i for i, w in enumerate(words) if norm(w) == last]
-                if hits:
-                    start = min(hits, key=lambda i: abs(i - (self.typed - 1))) + 1
-            self.type_words(words[start:])
+            return None
+        if CFG["DEBUG"]:
+            log(f"  hyp{'(final)' if final else ''} {len(pcm)/RATE/2:.1f}s: {' '.join(words)}")
+        return words
+
+    def last_typed_version(self, words, r):
+        """The hypothesis' copy of the last typed word, if it lines up."""
+        if self.typed_words and 0 < r <= len(words) and norm(words[r - 1]) == norm(self.typed_words[-1]):
+            return words[r - 1]
+        return None
+
+    def step(self):
+        """Re-transcribe the phrase and type the words two passes in a row agree on."""
+        with self.lock:
+            pcm, levels, speech = bytes(self.audio), list(self.levels), self.speech
+        if not speech or len(pcm) < RATE * 2:
+            return
+        words = self.hypothesis(pcm)
+        if words is None:
+            return
+        r, rp = resume_index(self.typed_words, words), resume_index(self.typed_words, self.prev)
+        new, old = words[r:], self.prev[rp:]
+        self.prev = words
+        agree = 0
+        for a, b in zip(old, new):
+            if norm(a) != norm(b):
+                break
+            agree += 1
+        # While the speaker may still be inside the newest word, whisper's guess for it is unreliable
+        speaking = self.quiet_tail(levels) < self.SETTLE
+        commit = min(agree, len(new) - (1 if speaking else 0))
+        if commit > 0:
+            self.type_words(new[:commit], hold=True, last=self.last_typed_version(words, r))
+
+    def end_phrase(self, split=False):
+        """Transcribe the whole phrase once more, type the rest and start a new phrase."""
+        with self.lock:
+            n = self.split_point(self.levels) if split else len(self.levels)
+            pcm, speech = bytes(self.audio[: n * FRAME * 2]), any(l > SPEECH_RMS for l in self.levels[:n])
+        words = self.hypothesis(pcm, final=True) if speech else []
+        if words is None:
+            words = []
+        r = resume_index(self.typed_words, words)
+        carry = self.typed_words[covered(self.typed_words, words):] if split else []
+        if not carry:
+            self.type_words(words[r:], last=self.last_typed_version(words, r))
+        if words:
             self.context = (self.context + " " + " ".join(words))[-200:]
-        else:
-            # Local agreement: words two passes agree on are stable; hold back the
-            # newest one since whisper often revises the word at the cut
-            agree = 0
-            for a, b in zip(self.prev, words):
-                if norm(a) != norm(b):
-                    break
-                agree += 1
-            self.prev = words
-            commit = max(0, min(agree, len(words) - 1))
-            if commit > self.typed:
-                self.type_words(words[self.typed:commit])
-                self.typed_words += words[self.typed:commit]
-                self.typed = commit
-        return len(pcm)
-
-    def end_phrase(self):
-        n = self.step(final=True)
+        if self.typed_words and not carry:
+            self.open_end = not TRAILING_PUNCT.search(self.typed_words[-1])
         with self.lock:
-            del self.audio[:n]       # keep audio that arrived during transcription
-            self.speech = any(self.rms_tail[-int(0.3 * RATE / FRAME):])
-        self.prev, self.typed, self.typed_words = [], 0, []
-
-    def feed(self, chunk):
-        a = array.array("h"); a.frombytes(chunk)
-        rms = math.sqrt(sum(x * x for x in a) / max(1, len(a)))
-        with self.lock:
-            self.audio += chunk
-            self.rms_tail = (self.rms_tail + [rms > SPEECH_RMS])[-50:]
-            if rms > SPEECH_RMS:
-                self.speech, self.silent_frames = True, 0
-            else:
-                self.silent_frames += 1
-            pause = self.speech and self.silent_frames * FRAME / RATE >= PAUSE
-            too_long = len(self.audio) / (RATE * 2) >= MAX_SEG
-            if not self.speech and len(self.audio) > RATE * 2:
-                del self.audio[:-RATE]   # keep only 0.5 s of leading silence
-        return pause or too_long
+            # Audio that came in meanwhile is the start of the next phrase
+            del self.audio[: n * FRAME * 2], self.levels[:n]
+            self.speech = any(l > SPEECH_RMS for l in self.levels)
+        self.prev, self.typed_words = [], carry
+        self.held = self.held and bool(carry)
 
 
 def main():
@@ -306,8 +429,6 @@ def main():
         log(f"mic source '{CFG['MIC_DESC']}' not found (see `pactl list sources short`)" if CFG["MIC_DESC"]
             else "no default mic source found (is PipeWire running?)", error=True)
         return 1
-    if not test_cmd:
-        mute_others(src)
     cmd = shlex.split(test_cmd) if test_cmd else [
         "pw-record", "--raw", "-P", f"{{ node.name = {OWN_NODE} application.name = {OWN_NODE} }}", "--target", src, "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
     try:
@@ -322,18 +443,17 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: stopping.set())
     log(f"streaming from {src}")
 
-    phrase_end = threading.Event()
-
     def reader():
         while True:
             chunk = rec.stdout.read(FRAME * 2)
-            if not chunk:
+            if len(chunk) < FRAME * 2:
                 break
-            if d.feed(chunk):
-                phrase_end.set()
+            d.feed(chunk)
         d.done.set()
 
     threading.Thread(target=reader, daemon=True).start()
+    if not test_cmd:
+        mute_others(src)            # after the recorder starts, so the first word isn't lost waiting on pactl
     ready = server_ready()
     if not ready:
         log("whisper-server not reachable (see `journalctl --user -u hotscribe-server`)", error=True)
@@ -350,13 +470,18 @@ def main():
             break
         if not test_cmd:
             mute_others(src)        # catches apps that start listening mid-hold
-        if phrase_end.is_set():
-            phrase_end.clear()
-            d.end_phrase()
+        pause, too_long = d.phrase_over()
+        if pause or too_long:
+            d.end_phrase(split=too_long and not pause)
         else:
             d.step()
 
-    time.sleep(0.15)                 # tail of the last word
+    # People let go of the key as they say the last word: keep listening until it
+    # has trailed off (up to TAIL seconds) so it isn't cut off
+    end = time.time() + TAIL
+    time.sleep(0.1)
+    while time.time() < end and not d.done.is_set() and d.quiet_tail() < 0.2:
+        time.sleep(0.02)
     rec.send_signal(signal.SIGINT)
     d.done.wait(1)
     unmute_others()                  # unmute right away; final words are only typing
