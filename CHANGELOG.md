@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.3](https://github.com/coolguy1333/hotscribe/compare/v1.2.2...v1.2.3) (2026-12-01)
+
+
+### Bug Fixes
+
+* never leave a key held down when dictation stops ([ca88ee4](https://github.com/coolguy1333/hotscribe/commit/ca88ee4ba2ddf23714931662348b35e1d4883ae3))
+* stop dropping and garbling words between phrases ([b2b4faa](https://github.com/coolguy1333/hotscribe/commit/b2b4faac9676b8105ddb4072b00d359d65f54074))
+* stop dropping and garbling words; never leave a key held ([f6f2770](https://github.com/coolguy1333/hotscribe/commit/f6f2770b8e78704c0b94adf19a67c3556e3d58fd))
+
 ## [1.2.2](https://github.com/coolguy1333/hotscribe/compare/v1.2.1...v1.2.2) (2026-11-30)
 
 
