@@ -26,55 +26,179 @@ _loader.exec_module(g4)
 _real_transcribe = g4.transcribe
 
 
+LOUD = (b"\x00\x10" * 20 + b"\x00\xf0" * 20) * (g4.FRAME // 40)   # one frame of speech
+QUIET = bytes(g4.FRAME * 2)
+
+
 class FakeDictation(g4.Dictation):
     """Feeds scripted hypotheses and records what would be typed."""
 
-    def __init__(self, hyps):
+    def __init__(self, hyps=(), seconds=2.0, quiet_end=0.0):
         super().__init__()
         self.hyps = iter(hyps)
         self.out = []
-        self.audio = bytearray(g4.RATE * 2 * 2)   # 2 s of audio, enough for any pass
-        self.speech = True
+        self.set_audio(seconds, quiet_end)
 
-    def type_words(self, words):
-        self.out += words
+    def set_audio(self, seconds, quiet_end=0.0):
+        """seconds of audio, the last quiet_end of it silent."""
+        self.audio, self.levels, self.speech = bytearray(), [], False
+        frames, quiet = int(seconds * g4.RATE / g4.FRAME), int(quiet_end * g4.RATE / g4.FRAME)
+        for i in range(frames):
+            self.feed(QUIET if i >= frames - quiet else LOUD)
+
+    def type_text(self, s):
+        self.out.append(s)
+        self.any_typed = True
+        return True
+
+    @property
+    def text(self):
+        return "".join(self.out)
 
 
 def run(hyps, final):
     d = FakeDictation(hyps)
     g4.transcribe = lambda pcm, prompt: next(d.hyps)
-    for _ in range(len(hyps) - 1):
+    for _ in range(len(hyps)):
         d.step()
-    d.audio = bytearray(g4.RATE * 2 * 2)
-    d.speech = True
     g4.transcribe = lambda pcm, prompt: final
     d.end_phrase()
-    return " ".join(d.out)
+    return d.text
 
 
 class TypingTests(unittest.TestCase):
+    def tearDown(self):
+        g4.transcribe = _real_transcribe
+
+    def steps(self, d, hyps):
+        it = iter(hyps)
+        g4.transcribe = lambda pcm, prompt: next(it)
+        for _ in hyps:
+            d.step()
+
     def test_types_stable_words_once(self):
         hyps = ["And so much.", "And so my fellow", "And so my fellow Americans", "And so my fellow Americans, ask"]
         self.assertEqual(run(hyps, "And so my fellow Americans, ask not."),
                          "And so my fellow Americans, ask not.")
 
     def test_unstable_tail_is_not_typed_early(self):
-        d = FakeDictation(["hello word", "hello world"])
-        g4.transcribe = lambda pcm, prompt: next(d.hyps)
-        d.step()
-        d.step()
-        self.assertEqual(d.out, ["hello"])         # "word"/"world" disagree, so it waits
+        d = FakeDictation()
+        self.steps(d, ["hello word", "hello world"])
+        self.assertEqual(d.text, "hello")          # "word"/"world" disagree, so it waits
+
+    def test_newest_word_waits_while_still_talking(self):
+        d = FakeDictation()
+        self.steps(d, ["hello world", "hello world"])
+        self.assertEqual(d.text, "hello")
+
+    def test_newest_word_typed_once_speech_has_stopped(self):
+        d = FakeDictation(quiet_end=0.5)
+        self.steps(d, ["hello world", "hello world"])
+        self.assertEqual(d.text, "hello world")
 
     def test_final_realigns_after_last_typed_word(self):
         # Typed "my fellow" early; the final pass adds a leading word, which must not duplicate text
-        d = FakeDictation(["my fellow Americans", "my fellow Americans"])
-        g4.transcribe = lambda pcm, prompt: next(d.hyps)
-        d.step()
-        d.step()
-        self.assertEqual(d.out, ["my", "fellow"])
+        d = FakeDictation()
+        self.steps(d, ["my fellow Americans", "my fellow Americans"])
+        self.assertEqual(d.text, "my fellow")
         g4.transcribe = lambda pcm, prompt: "And so my fellow Americans."
         d.end_phrase()
-        self.assertEqual(" ".join(d.out), "my fellow Americans.")
+        self.assertEqual(d.text, "my fellow Americans.")
+
+    def test_rewritten_words_are_not_typed_twice(self):
+        d = FakeDictation()
+        self.steps(d, ["my voice to text cuts", "my voice to text cuts off"])
+        self.steps(d, ["my voice-to-text cuts off and", "my voice-to-text cuts off and the"])
+        self.assertEqual(d.text, "my voice to text cuts off and")
+
+    def test_punctuation_comes_from_the_newest_pass(self):
+        # Whisper ends a partial phrase with "." and turns it into "," once it hears more
+        d = FakeDictation()
+        self.steps(d, ["I think it is full. But", "I think it is full. And"])
+        self.assertEqual(d.text, "I think it is full")
+        self.steps(d, ["I think it is full, but I'm not", "I think it is full, but I'm not sure"])
+        self.assertEqual(d.text, "I think it is full, but I'm not")
+        g4.transcribe = lambda pcm, prompt: "I think it is full, but I'm not sure."
+        d.end_phrase()
+        self.assertEqual(d.text, "I think it is full, but I'm not sure.")
+
+    def test_unpunctuated_phrase_gets_a_period_before_a_new_sentence(self):
+        d = FakeDictation()
+        g4.transcribe = lambda pcm, prompt: "it comes out weird"
+        d.end_phrase()
+        d.set_audio(2.0)
+        g4.transcribe = lambda pcm, prompt: "Can you fix it?"
+        d.end_phrase()
+        self.assertEqual(d.text, "it comes out weird. Can you fix it?")
+
+    def test_unpunctuated_phrase_continued_in_lowercase_gets_none(self):
+        d = FakeDictation()
+        g4.transcribe = lambda pcm, prompt: "it comes out"
+        d.end_phrase()
+        d.set_audio(2.0)
+        g4.transcribe = lambda pcm, prompt: "weird and I hate it."
+        d.end_phrase()
+        self.assertEqual(d.text, "it comes out weird and I hate it.")
+
+    def test_pause_is_judged_on_current_audio(self):
+        # Regression: a pause seen while the last phrase was transcribed used to end the next
+        # phrase right away, splitting words ("Can you miss it? Make sure ...")
+        d = FakeDictation(seconds=2.0)
+        d.set_audio(1.0)
+        for _ in range(int(1.2 * g4.RATE / g4.FRAME)):
+            d.feed(QUIET)
+        self.assertTrue(d.phrase_over()[0])
+        g4.transcribe = lambda pcm, prompt: (d.feed(LOUD), "Done.")[1]   # speech starts meanwhile
+        d.end_phrase()
+        self.assertEqual(d.phrase_over(), (False, False))
+
+    def test_speech_arriving_during_the_final_pass_is_kept(self):
+        # Regression: a short word right after a phrase ("and") was thrown away untranscribed
+        d = FakeDictation(seconds=1.0, quiet_end=0.0)
+
+        def final(pcm, prompt):
+            for _ in range(8):
+                d.feed(LOUD)
+            return "First part."
+        g4.transcribe = final
+        d.end_phrase()
+        self.assertTrue(d.speech)
+        self.assertEqual(len(d.levels), 8)
+        self.assertEqual(len(d.audio), 8 * g4.FRAME * 2)
+
+    def test_long_phrase_ends_at_a_short_breath(self):
+        d = FakeDictation(seconds=g4.LONG + 1)
+        for _ in range(int(0.35 * g4.RATE / g4.FRAME)):
+            d.feed(QUIET)
+        self.assertEqual(d.phrase_over(), (True, False))
+
+    def test_forced_split_does_not_retype_words_after_the_cut(self):
+        d = FakeDictation()
+        self.steps(d, ["one two three four five", "one two three four five six"])
+        self.assertEqual(d.text, "one two three four five")
+        # Cut after "three": the final pass only hears the first part
+        with mock.patch.object(d, "split_point", return_value=len(d.levels) // 2):
+            g4.transcribe = lambda pcm, prompt: "One, two, three."
+            d.end_phrase(split=True)
+        self.assertEqual(d.typed_words, ["four", "five"])
+        g4.transcribe = lambda pcm, prompt: "Four five six."
+        d.end_phrase()
+        self.assertEqual(d.text, "one two three four five six.")
+
+    def test_split_point_prefers_a_gap(self):
+        d = FakeDictation()
+        levels = [500.0] * 100
+        levels[70:76] = [0.0] * 6
+        self.assertEqual(d.split_point(levels), 73)
+        self.assertEqual(d.split_point([500.0] * 50 + [300.0] * 10 + [200.0] + [500.0] * 9), 61)
+
+    def test_resume_index_and_covered(self):
+        self.assertEqual(g4.resume_index([], ["a"]), 0)
+        self.assertEqual(g4.resume_index(["my", "voice", "to", "text"], ["my", "voice-to-text", "cuts"]), 2)
+        self.assertEqual(g4.resume_index(["my", "voice", "to"], ["my", "voice-to-text", "cuts"]), 2)
+        self.assertEqual(g4.resume_index(["my", "voice-to-text"], ["my", "voice", "to", "text", "cuts"]), 4)
+        self.assertEqual(g4.covered(["one", "two", "three", "four"], ["One,", "two."]), 2)
+        self.assertEqual(g4.covered(["the", "set", "up", "is", "done"], ["The", "setup"]), 3)
 
     def test_norm_ignores_case_and_punctuation(self):
         self.assertEqual(g4.norm("Americans,"), g4.norm("americans"))
@@ -91,21 +215,21 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg["MIC_DESC"], "")
         self.assertEqual(cfg["TYPE_CMD"], ["ydotool", "type", "--key-delay", "3", "--"])
         self.assertEqual(cfg["PORT"], "8178")
-        self.assertEqual((cfg["STEP"], cfg["PAUSE"], cfg["MAX_SEG"], cfg["SPEECH_RMS"]), (0.4, 0.6, 25.0, 150.0))
+        self.assertEqual((cfg["STEP"], cfg["PAUSE"], cfg["MAX_SEG"], cfg["SPEECH_RMS"]), (0.4, 1.0, 25.0, 150.0))
         self.assertFalse(cfg["DEBUG"])
         self.assertEqual(cfg["TEST_AUDIO_CMD"], "")
 
     def test_module_uses_defaults_without_config(self):
         self.assertEqual(g4.SERVER, "http://127.0.0.1:8178")
-        self.assertEqual((g4.STEP, g4.PAUSE, g4.MAX_SEG, g4.SPEECH_RMS), (0.4, 0.6, 25.0, 150.0))
+        self.assertEqual((g4.STEP, g4.PAUSE, g4.MAX_SEG, g4.SPEECH_RMS), (0.4, 1.0, 25.0, 150.0))
 
     def test_values_from_env(self):
         cfg = g4.load_config({"HOTSCRIBE_MIC_DESC": "Mic (mic)", "HOTSCRIBE_PORT": "9000", "HOTSCRIBE_STEP": "0.5",
-                              "HOTSCRIBE_PAUSE": "1", "HOTSCRIBE_MAX_SEG": "20", "HOTSCRIBE_SPEECH_RMS": "300",
+                              "HOTSCRIBE_PAUSE": "0.8", "HOTSCRIBE_MAX_SEG": "20", "HOTSCRIBE_SPEECH_RMS": "300",
                               "HOTSCRIBE_DEBUG": "1"})
         self.assertEqual(cfg["MIC_DESC"], "Mic (mic)")
         self.assertEqual(cfg["PORT"], "9000")
-        self.assertEqual((cfg["STEP"], cfg["PAUSE"], cfg["MAX_SEG"], cfg["SPEECH_RMS"]), (0.5, 1.0, 20.0, 300.0))
+        self.assertEqual((cfg["STEP"], cfg["PAUSE"], cfg["MAX_SEG"], cfg["SPEECH_RMS"]), (0.5, 0.8, 20.0, 300.0))
         self.assertTrue(cfg["DEBUG"])
 
     def test_legacy_g4_names_still_work(self):
@@ -123,7 +247,7 @@ class ConfigTests(unittest.TestCase):
     def test_bad_values_fall_back_to_defaults(self):
         cfg = g4.load_config({"HOTSCRIBE_STEP": "fast", "HOTSCRIBE_PAUSE": "-1", "HOTSCRIBE_PORT": "http",
                               "HOTSCRIBE_SPEECH_RMS": "nan", "HOTSCRIBE_TYPE_CMD": "   "})
-        self.assertEqual((cfg["STEP"], cfg["PAUSE"], cfg["SPEECH_RMS"]), (0.4, 0.6, 150.0))
+        self.assertEqual((cfg["STEP"], cfg["PAUSE"], cfg["SPEECH_RMS"]), (0.4, 1.0, 150.0))
         self.assertEqual(cfg["PORT"], "8178")
         self.assertEqual(cfg["TYPE_CMD"][0], "ydotool")
 
@@ -236,6 +360,34 @@ class TypeCommandTests(unittest.TestCase):
 
     def test_nothing_to_type(self):
         self.assertIsNone(self.typed({}, []))
+
+    def test_typer_runs_in_its_own_session(self):
+        # A stop signal for the streamer must not kill the typer between key-down and key-up
+        d = g4.Dictation()
+        with mock.patch.object(g4.subprocess, "run") as run:
+            d.type_words(["hi"])
+        self.assertTrue(run.call_args.kwargs.get("start_new_session"))
+
+
+class ReleaseKeysTests(unittest.TestCase):
+    def released(self, env):
+        with mock.patch.dict(g4.CFG, g4.load_config(env)), mock.patch.object(g4.subprocess, "run") as run:
+            g4.release_keys()
+        return run.call_args[0][0] if run.called else None
+
+    def test_releases_every_key_with_ydotool(self):
+        cmd = self.released({})
+        self.assertEqual(cmd[:4], ["ydotool", "key", "-d", "0"])
+        self.assertEqual(cmd[4:], [f"{k}:0" for k in range(1, 249)])
+        self.assertFalse(any(a.endswith(":1") for a in cmd))
+
+    def test_skipped_for_other_typers(self):
+        self.assertIsNone(self.released({"HOTSCRIBE_TYPE_CMD": "wtype"}))
+
+    def test_service_only_signals_the_main_process(self):
+        unit = read(os.path.join(HERE, "..", "systemd", "hotscribe.service"))
+        self.assertIn("KillMode=mixed", unit)
+        self.assertIn("hotscribe-stream --cleanup", unit)
 
 
 def read(path):
