@@ -212,6 +212,9 @@ its description or name exactly.
 - Typing works in a terminal but not from the hotkey: check the log for `type command ... failed`.
 - Or switch tools: `HOTSCRIBE_TYPE_CMD=wtype` on Sway/Hyprland, `"xdotool type --delay 3 --"` on X11.
 
+**A key keeps repeating** after you let go: run `~/.local/bin/hotscribe-stream --cleanup` (or press and release that
+key). Make sure `hotscribe.service` has `KillMode=mixed` (re-run `install.sh` and `systemctl --user daemon-reload`).
+
 **Stuck muted** in another app: run `~/.local/bin/hotscribe-stream --unmute`. If that doesn't help, unmute the app's
 recording stream in `pavucontrol` (Recording tab).
 
