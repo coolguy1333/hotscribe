@@ -14,7 +14,9 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Homelab runner (CT 220 on HELP) for our own branches; PRs from forks run on GitHub's runner so
+    # outside code never runs in the homelab.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","homelab"]') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -27,7 +29,9 @@ jobs:
 
   # The same build the release job runs, so a broken tarball can't ship
   package:
-    runs-on: ubuntu-latest
+    # Homelab runner (CT 220 on HELP) for our own branches; PRs from forks run on GitHub's runner so
+    # outside code never runs in the homelab.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","homelab"]') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -39,7 +43,9 @@ jobs:
 
   # Builds the Arch package from that tarball with makepkg, checksum included
   pkgbuild:
-    runs-on: ubuntu-latest
+    # Homelab runner (CT 220 on HELP) for our own branches; PRs from forks run on GitHub's runner so
+    # outside code never runs in the homelab.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","homelab"]') }}
     timeout-minutes: 30
     container: archlinux:base-devel
     steps:
@@ -75,3 +81,8 @@ jobs:
           pacman -U --noconfirm "$pkg"
           su builder -c 'hotscribe-install --help' >/dev/null
           su builder -c 'hotscribe-install --print-gkeybind' | grep -q 'runuser -u builder'
+      # The container runs as root; give the checkout back to the runner's user so the next job on a
+      # self-hosted runner can clean it (on GitHub-hosted runners this changes nothing).
+      - name: Hand the workspace back to the runner user
+        if: always()
+        run: chown -R "$(stat -c %u:%g "$GITHUB_WORKSPACE/..")" "$GITHUB_WORKSPACE"
