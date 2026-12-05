@@ -38,6 +38,7 @@ def load_config(env):
     cfg = {"MIC_DESC": setting(env, "MIC_DESC"),          # PipeWire source description or name; "" = default source
            "TYPE_CMD": shlex.split(setting(env, "TYPE_CMD", DEFAULT_TYPE_CMD)),
            "DEBUG": setting(env, "DEBUG") not in ("", "0"),
+           "CLEAN": setting(env, "CLEAN", "1").lower() not in ("0", "off", "no", "false"),   # tidy up the text
            "TEST_AUDIO_CMD": setting(env, "TEST_AUDIO_CMD"),   # testing: raw s16 16 kHz mono on stdout
            "PORT": setting(env, "PORT", "8178")}
     if not cfg["TYPE_CMD"]:
@@ -120,6 +121,57 @@ def server_ready(timeout=20.0):
     return False
 
 
+FILLER = re.compile(r"(?:u+m+|u+h+|uh+m+|e+r+m*|a+h+m+|h+m+|m*hm+|mm+|eh+)", re.I)
+# Only dropped when whisper sets them off with a comma, so "I like it" stays
+FILLER_PHRASES = (("you", "know"), ("i", "mean"), ("like",), ("kind", "of"), ("sort", "of"),
+                  ("basically",), ("actually",), ("literally",))
+NO_STUTTER = {"that", "had", "is", "do", "no", "very", "bye", "so", "ha", "knock", "really", "many"}
+ELLIPSIS = re.compile(r"\s*(?:\.{2,}|\u2026)\s*")
+EDGE = ".,!?;:\"'()"
+
+
+def clean_text(text):
+    """Dictation tidy-up: drop ellipses and filler words, collapse stutters, fix "i" and sentence caps.
+
+    Deterministic and applied to every hypothesis the same way, so live typing keeps matching passes up.
+    """
+    words = ELLIPSIS.sub(" ", text).split()
+    out, cap, i = [], True, 0
+    while i < len(words):
+        w = words[i]
+        core = w.strip(EDGE)
+        if core and FILLER.fullmatch(core):
+            if w[-1] in ".!?":
+                if out:
+                    out[-1] = out[-1].rstrip(",;:") + w[-1]
+                cap = True
+            i += 1
+            continue
+        low = [x.strip(EDGE).lower() for x in words[i:i + 2]]
+        phrase = next((p for p in FILLER_PHRASES
+                       if tuple(low[:len(p)]) == p and words[i + len(p) - 1].endswith(",")
+                       and (cap or not out or out[-1].endswith(","))), None)
+        if phrase:
+            i += len(phrase)
+            continue
+        if out and core and core.lower() == out[-1].strip(EDGE).lower() and core.lower() not in NO_STUTTER \
+                and out[-1][-1] not in ".!?":
+            if w[-1] in ".,!?;:":
+                out[-1] = w
+            i += 1
+            continue
+        if re.fullmatch(r"i(?:['\u2019].*)?", core):
+            w = "I" + w[1:]
+        if cap and w[:1].islower():
+            w = w[:1].upper() + w[1:]
+        out.append(w)
+        cap = w[-1] in ".!?"
+        i += 1
+    if out:
+        out[-1] = out[-1].rstrip(",;:") or out[-1]
+    return " ".join(out)
+
+
 def transcribe(pcm: bytes, prompt: str) -> str:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -136,12 +188,15 @@ def transcribe(pcm: bytes, prompt: str) -> str:
     # Generous timeout: a long phrase on a CPU-only build can take a while
     text = json.loads(urllib.request.urlopen(req, timeout=60).read()).get("text", "")
     text = " ".join(text.split())
-    return "" if text.lower() in HALLUCINATIONS else text
+    if text.lower() in HALLUCINATIONS:
+        return ""
+    return clean_text(text) if CFG["CLEAN"] else text
 
 
 # --- mute other apps (Discord etc.) listening to the mic while dictating ---
 MUTED_FILE = os.path.join(RUN, "hotscribe", "muted.json")
 OWN_NODE = "hotscribe"
+CHAT_APPS = ("discord", "vesktop", "webcord", "armcord", "legcord", "teamspeak", "mumble")
 
 
 def read_muted():
@@ -158,7 +213,18 @@ def listens_to(o, src, src_idx):
     The second case happens when the mic's node is recreated (e.g. the mixer app restarts):
     apps like Discord fall back to another mic, keep target.object=src, and still hear you.
     """
-    target = o["properties"].get("target.object")
+    p = o["properties"]
+    target = p.get("target.object")
+    # Chat apps are always muted, even when they record straight from the hardware mic
+    # instead of the (virtual) source we dictate from: they'd still hear you.
+    app = " ".join(str(p.get(k, "")) for k in
+                   ("application.name", "application.process.binary", "node.name")).lower()
+    if any(n in app for n in CHAT_APPS):
+        return True
+    # Mixer/effects feeds (e.g. Audio Mixer's amx_fxin_*) when dictating from the hardware mic:
+    # muting them would silence the whole mixer chain (Record bus etc.), not just one app.
+    if p.get("media.role") == "DSP" or str(p.get("node.name", "")).startswith("amx_"):
+        return False
     return o["source"] == src_idx or (target is not None and target in (src, str(src_idx)))
 
 
@@ -443,11 +509,18 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: stopping.set())
     log(f"streaming from {src}")
 
+    stats = {"frames": 0, "loud": 0, "peak": 0.0, "lv": []}
+
     def reader():
         while True:
             chunk = rec.stdout.read(FRAME * 2)
             if len(chunk) < FRAME * 2:
                 break
+            lv = frame_rms(chunk)
+            stats["frames"] += 1
+            stats["loud"] += lv > SPEECH_RMS
+            stats["peak"] = max(stats["peak"], lv)
+            stats["lv"].append(lv)
             d.feed(chunk)
         d.done.set()
 
@@ -487,6 +560,10 @@ def main():
     unmute_others()                  # unmute right away; final words are only typing
     if ready:
         d.end_phrase()
+    lv = sorted(stats["lv"]) or [0]
+    log(f"audio: {stats['frames'] * FRAME / RATE:.1f}s received, level median {lv[len(lv) // 2]:.0f} "
+        f"p90 {lv[len(lv) * 9 // 10]:.0f} peak {stats['peak']:.0f}, "
+        f"{stats['loud']} frame(s) over SPEECH_RMS={SPEECH_RMS:.0f}")
     log("stopped")
     return 0
 
