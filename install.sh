@@ -117,6 +117,9 @@ HOTSCRIBE_MAX_SEG=25
 # Loudness that counts as speech. Raise it if background noise keeps phrases open.
 HOTSCRIBE_SPEECH_RMS=150
 
+# 1 (default) = tidy the text: no ellipses or filler words, stutters collapsed, capitals fixed. 0 = raw.
+HOTSCRIBE_CLEAN=1
+
 # 1 = log every hypothesis and the typed text to \$XDG_RUNTIME_DIR/hotscribe/log
 HOTSCRIBE_DEBUG=
 EOF
