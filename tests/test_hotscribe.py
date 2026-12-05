@@ -533,6 +533,25 @@ class EndToEndTests(unittest.TestCase):
         self.assertNotIn("Hello", log)          # dictated text stays out of the log unless debugging
 
 
+class ListensToTests(unittest.TestCase):
+    MIC = "alsa_input.usb-Mic"
+
+    def out(self, source, **props):
+        return {"source": source, "properties": props}
+
+    def test_streams_on_the_mic(self):
+        lt = g4.listens_to
+        self.assertTrue(lt(self.out(5, **{"application.name": "Firefox"}), self.MIC, 5))
+        self.assertTrue(lt(self.out(9, **{"target.object": self.MIC}), self.MIC, 5))   # fell back elsewhere
+        self.assertFalse(lt(self.out(9, **{"application.name": "Firefox"}), self.MIC, 5))
+        self.assertTrue(lt(self.out(9, **{"application.name": "vesktop"}), self.MIC, 5))   # chat: always
+
+    def test_mixer_feeds_are_left_alone(self):
+        lt = g4.listens_to
+        self.assertFalse(lt(self.out(5, **{"node.name": "amx_fxin_c1-5"}), self.MIC, 5))
+        self.assertFalse(lt(self.out(5, **{"node.name": "fx", "media.role": "DSP"}), self.MIC, 5))
+
+
 class CleanTextTests(unittest.TestCase):
     def test_cleanup(self):
         c = g4.clean_text
