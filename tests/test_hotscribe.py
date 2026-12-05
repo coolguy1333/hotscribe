@@ -533,5 +533,15 @@ class EndToEndTests(unittest.TestCase):
         self.assertNotIn("Hello", log)          # dictated text stays out of the log unless debugging
 
 
+class CleanTextTests(unittest.TestCase):
+    def test_cleanup(self):
+        c = g4.clean_text
+        self.assertEqual(c("Um, so i went to the the store... and uh I like it."), "So I went to the store and I like it.")
+        self.assertEqual(c("So, like, I mean, it's fine"), "So, it's fine")
+        self.assertEqual(c("Hmm. i think, you know, it works\u2026"), "I think, it works")
+        self.assertEqual(c("I know that that is true"), "I know that that is true")
+        self.assertEqual(c("I like pizza"), "I like pizza")
+
+
 if __name__ == "__main__":
     unittest.main()
