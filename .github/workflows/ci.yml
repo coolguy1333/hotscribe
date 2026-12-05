@@ -14,7 +14,9 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Homelab runner (CT 220 on HELP) for our own branches; PRs from forks run on GitHub's runner so
+    # outside code never runs in the homelab.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","homelab"]') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -27,7 +29,9 @@ jobs:
 
   # The same build the release job runs, so a broken tarball can't ship
   package:
-    runs-on: ubuntu-latest
+    # Homelab runner (CT 220 on HELP) for our own branches; PRs from forks run on GitHub's runner so
+    # outside code never runs in the homelab.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","homelab"]') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -39,7 +43,9 @@ jobs:
 
   # Builds the Arch package from that tarball with makepkg, checksum included
   pkgbuild:
-    runs-on: ubuntu-latest
+    # Homelab runner (CT 220 on HELP) for our own branches; PRs from forks run on GitHub's runner so
+    # outside code never runs in the homelab.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","homelab"]') }}
     timeout-minutes: 30
     container: archlinux:base-devel
     steps:
