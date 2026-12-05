@@ -9,7 +9,7 @@ whisper-server.
 
 Settings come from the environment (~/.config/hotscribe/config.env via systemd).
 """
-import array, difflib, unicodedata, io, json, math, os, re, shlex, signal, subprocess, sys, threading, time, urllib.request, uuid, wave
+import array, collections, difflib, unicodedata, io, json, math, os, re, shlex, signal, subprocess, sys, threading, time, urllib.request, uuid, wave
 
 RATE = 16000
 FRAME = 480                 # 30 ms
@@ -21,7 +21,7 @@ NUMBERS = {                 # name: (default, minimum)
     "STEP": (0.4, 0.05),    # seconds between re-transcriptions
     "PAUSE": (1.0, 0.1),    # silence that ends a phrase
     "MAX_SEG": (25.0, 2.0), # force a phrase break before whisper's 30 s window
-    "SPEECH_RMS": (150.0, 1.0),  # frame loudness (s16 RMS) that counts as speech
+    "SPEECH_RMS": (None, 1.0),   # frame loudness (s16 RMS) that counts as speech; None/"auto" = adaptive
 }
 _config_errors = []
 
@@ -48,12 +48,15 @@ def load_config(env):
         cfg["PORT"] = "8178"
     for name, (default, minimum) in NUMBERS.items():
         raw = setting(env, name)
+        if default is None and raw.lower() == "auto":
+            raw = ""
         try:
             value = float(raw) if raw else default
-            if not value >= minimum:
+            if value is not None and not value >= minimum:
                 raise ValueError
         except ValueError:
-            _config_errors.append(f"HOTSCRIBE_{name}={raw!r} is not a number >= {minimum}, using {default}")
+            _config_errors.append(f"HOTSCRIBE_{name}={raw!r} is not a number >= {minimum}, "
+                                  f"using {'auto' if default is None else default}")
             value = default
         cfg[name] = value
     return cfg
@@ -337,6 +340,66 @@ def frame_rms(chunk):
     return math.sqrt(sum(x * x for x in a) / max(1, len(a)))
 
 
+class SpeechGate:
+    """The loudness that counts as speech.
+
+    Fixed when HOTSCRIBE_SPEECH_RMS is a number. Otherwise it follows the background noise: the
+    threshold is FACTOR x the noise floor, and the floor is a low percentile of the last WINDOW
+    seconds of frame levels. Speech always has short gaps between words and syllables, so the
+    quietest frames are background noise even if you start talking at once and never stop. A new
+    press starts from the floor the last one measured (saved in $XDG_RUNTIME_DIR), so there is no
+    calibration step to talk over, and a quiet or turned-down mic still gets heard.
+    """
+    FACTOR, LOW, HIGH = 3.0, 40.0, 400.0    # threshold = FACTOR x floor, kept within LOW..HIGH
+    DEFAULT_FLOOR = 20.0                    # before anything was measured: threshold 60
+    WINDOW, PCT, MIN_FRAMES = 10.0, 0.10, 33    # seconds, percentile, frames (~1 s) before trusting it
+
+    def __init__(self, fixed=None, state=None):
+        self.fixed, self.state = fixed, state
+        self.saved = self.DEFAULT_FLOOR
+        if fixed is None and state:
+            try:
+                with open(state) as f:
+                    self.saved = min(max(float(f.read()), 1.0), self.HIGH / self.FACTOR)
+            except (OSError, ValueError):
+                pass
+        self.recent = collections.deque(maxlen=int(self.WINDOW * RATE / FRAME))
+        self.floor = self.saved
+        self.value = fixed if fixed is not None else self._clamp(self.floor)
+        self.n = 0
+
+    def _clamp(self, floor):
+        return min(max(self.FACTOR * floor, self.LOW), self.HIGH)
+
+    def add(self, level):
+        if self.fixed is not None:
+            return
+        self.recent.append(level)
+        self.n += 1
+        if self.n % 10 and self.n != self.MIN_FRAMES:
+            return
+        measured = sorted(self.recent)[int(len(self.recent) * self.PCT)]
+        # Blend the saved floor out over the first second, then trust what we hear
+        w = min(1.0, len(self.recent) / self.MIN_FRAMES)
+        self.floor = w * measured + (1 - w) * self.saved
+        self.value = self._clamp(self.floor)
+
+    def save(self):
+        if self.fixed is None and self.state and len(self.recent) >= self.MIN_FRAMES:
+            try:
+                with open(self.state, "w") as f:
+                    f.write(f"{self.floor:.1f}\n")
+            except OSError:
+                pass
+
+    def describe(self):
+        return f"{self.value:.0f} (fixed)" if self.fixed is not None else \
+            f"{self.value:.0f} (auto, noise floor {self.floor:.0f})"
+
+
+GATE = SpeechGate(SPEECH_RMS, os.path.join(RUN, "hotscribe", "noise"))
+
+
 class Dictation:
     SETTLE = 0.3                 # quiet after the newest word before it counts as finished
 
@@ -356,10 +419,11 @@ class Dictation:
     # --- audio side (reader thread) ---
     def feed(self, chunk):
         level = frame_rms(chunk)
+        GATE.add(level)
         with self.lock:
             self.audio += chunk
             self.levels.append(level)
-            if level > SPEECH_RMS:
+            if level > GATE.value:
                 self.speech = True
             elif not self.speech and len(self.levels) * FRAME > RATE:
                 keep = int(0.5 * RATE / FRAME)      # only 0.5 s of leading silence
@@ -372,7 +436,7 @@ class Dictation:
                 levels = list(self.levels)
         n = 0
         for level in reversed(levels):
-            if level > SPEECH_RMS:
+            if level > GATE.value:
                 break
             n += 1
         return n * FRAME / RATE
@@ -390,7 +454,7 @@ class Dictation:
         """Frame to cut an over-long phrase at: the middle of its last real gap, else its quietest frame."""
         best, run, start = None, 0, len(levels) // 2
         for i in range(start, len(levels)):
-            run = run + 1 if levels[i] <= SPEECH_RMS else 0
+            run = run + 1 if levels[i] <= GATE.value else 0
             if run and (best is None or run >= best[0]):
                 best = (run, i)
         if best:
@@ -485,7 +549,7 @@ class Dictation:
         """Transcribe the whole phrase once more, type the rest and start a new phrase."""
         with self.lock:
             n = self.split_point(self.levels) if split else len(self.levels)
-            pcm, speech = bytes(self.audio[: n * FRAME * 2]), any(l > SPEECH_RMS for l in self.levels[:n])
+            pcm, speech = bytes(self.audio[: n * FRAME * 2]), any(l > GATE.value for l in self.levels[:n])
         words = self.hypothesis(pcm, final=True) if speech else []
         if words is None:
             words = []
@@ -500,7 +564,7 @@ class Dictation:
         with self.lock:
             # Audio that came in meanwhile is the start of the next phrase
             del self.audio[: n * FRAME * 2], self.levels[:n]
-            self.speech = any(l > SPEECH_RMS for l in self.levels)
+            self.speech = any(l > GATE.value for l in self.levels)
         self.prev, self.typed_words = [], carry
         self.held = self.held and bool(carry)
 
@@ -537,7 +601,7 @@ def main():
                 break
             lv = frame_rms(chunk)
             stats["frames"] += 1
-            stats["loud"] += lv > SPEECH_RMS
+            stats["loud"] += lv > GATE.value
             stats["peak"] = max(stats["peak"], lv)
             stats["lv"].append(lv)
             d.feed(chunk)
@@ -582,7 +646,8 @@ def main():
     lv = sorted(stats["lv"]) or [0]
     log(f"audio: {stats['frames'] * FRAME / RATE:.1f}s received, level median {lv[len(lv) // 2]:.0f} "
         f"p90 {lv[len(lv) * 9 // 10]:.0f} peak {stats['peak']:.0f}, "
-        f"{stats['loud']} frame(s) over SPEECH_RMS={SPEECH_RMS:.0f}")
+        f"{stats['loud']} frame(s) over the speech threshold {GATE.describe()}")
+    GATE.save()
     log("stopped")
     return 0
 
