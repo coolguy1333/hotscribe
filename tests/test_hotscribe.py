@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import http.server
 import json
+import shutil
 import os
 import subprocess
 import sys
@@ -215,13 +216,13 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg["MIC_DESC"], "")
         self.assertEqual(cfg["TYPE_CMD"], ["ydotool", "type", "--key-delay", "3", "--escape=0", "--"])
         self.assertEqual(cfg["PORT"], "8178")
-        self.assertEqual((cfg["STEP"], cfg["PAUSE"], cfg["MAX_SEG"], cfg["SPEECH_RMS"]), (0.4, 1.0, 25.0, 150.0))
+        self.assertEqual((cfg["STEP"], cfg["PAUSE"], cfg["MAX_SEG"], cfg["SPEECH_RMS"]), (0.4, 1.0, 25.0, None))
         self.assertFalse(cfg["DEBUG"])
         self.assertEqual(cfg["TEST_AUDIO_CMD"], "")
 
     def test_module_uses_defaults_without_config(self):
         self.assertEqual(g4.SERVER, "http://127.0.0.1:8178")
-        self.assertEqual((g4.STEP, g4.PAUSE, g4.MAX_SEG, g4.SPEECH_RMS), (0.4, 1.0, 25.0, 150.0))
+        self.assertEqual((g4.STEP, g4.PAUSE, g4.MAX_SEG, g4.SPEECH_RMS), (0.4, 1.0, 25.0, None))
 
     def test_values_from_env(self):
         cfg = g4.load_config({"HOTSCRIBE_MIC_DESC": "Mic (mic)", "HOTSCRIBE_PORT": "9000", "HOTSCRIBE_STEP": "0.5",
@@ -247,7 +248,7 @@ class ConfigTests(unittest.TestCase):
     def test_bad_values_fall_back_to_defaults(self):
         cfg = g4.load_config({"HOTSCRIBE_STEP": "fast", "HOTSCRIBE_PAUSE": "-1", "HOTSCRIBE_PORT": "http",
                               "HOTSCRIBE_SPEECH_RMS": "nan", "HOTSCRIBE_TYPE_CMD": "   "})
-        self.assertEqual((cfg["STEP"], cfg["PAUSE"], cfg["SPEECH_RMS"]), (0.4, 1.0, 150.0))
+        self.assertEqual((cfg["STEP"], cfg["PAUSE"], cfg["SPEECH_RMS"]), (0.4, 1.0, None))
         self.assertEqual(cfg["PORT"], "8178")
         self.assertEqual(cfg["TYPE_CMD"][0], "ydotool")
 
@@ -563,6 +564,46 @@ class AsciiTextTests(unittest.TestCase):
                          "Don't \"quote\" me - cafe... naive")
         self.assertEqual(a("It's 50% done (maybe) - okay!"), "It's 50% done (maybe) - okay!")
         self.assertEqual(a("emoji \U0001f600 gone"), "emoji  gone")
+
+
+class SpeechGateTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.state = os.path.join(self.dir, "noise")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_fixed(self):
+        g = g4.SpeechGate(150.0, self.state)
+        for _ in range(100):
+            g.add(5)
+        self.assertEqual(g.value, 150.0)
+        g.save()
+        self.assertFalse(os.path.exists(self.state))
+        self.assertTrue(g4.load_config({"HOTSCRIBE_SPEECH_RMS": "auto"})["SPEECH_RMS"] is None)
+
+    def test_quiet_mic_continuous_speech(self):
+        # Talking from the first frame, quietly (speech ~75-250, gaps between words at ~12)
+        g = g4.SpeechGate(None, self.state)
+        self.assertEqual(g.value, 60.0)             # nothing measured yet
+        for i in range(600):
+            g.add(12 if i % 5 == 0 else 75 + (i * 37) % 180)
+        self.assertEqual(g.value, g.LOW)            # floor ~12 -> clamped to 40, below the speech
+        g.save()
+        self.assertEqual(g4.SpeechGate(None, self.state).value, g.LOW)   # next press starts there
+
+    def test_noisy_room(self):
+        g = g4.SpeechGate(None, self.state)
+        for i in range(600):
+            g.add(100 if i % 4 else 900)            # fan noise ~100, speech ~900
+        self.assertAlmostEqual(g.value, 300.0)
+        g.save()
+        g2 = g4.SpeechGate(None, self.state)
+        self.assertAlmostEqual(g2.value, 300.0)
+        for _ in range(400):
+            g2.add(10)                              # fan off: follows it down
+        self.assertEqual(g2.value, g2.LOW)
 
 
 class CleanTextTests(unittest.TestCase):
