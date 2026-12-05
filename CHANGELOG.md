@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.4.1](https://github.com/coolguy1333/hotscribe/compare/v1.4.0...v1.4.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* harden the whisper-server connection, unmuting and model downloads ([e4a4edc](https://github.com/coolguy1333/hotscribe/commit/e4a4edc654159cba159eefa5d6c2387b966773cf))
+* only send audio to a whisper-server owned by our own user ([2af3bc7](https://github.com/coolguy1333/hotscribe/commit/2af3bc7e298738f6e625c2fe6e068b10be4252de))
+* verify model downloads and harden the typing and server defaults ([1444d29](https://github.com/coolguy1333/hotscribe/commit/1444d2943500424b6d6d5f4d665e97f93ed5ecc5))
+
 ## [1.4.0](https://github.com/coolguy1333/hotscribe/compare/v1.3.1...v1.4.0) (2026-12-05)
 
 
