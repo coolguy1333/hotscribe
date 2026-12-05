@@ -28,6 +28,8 @@ LEGACY_WHISPER_DIR=$HOME/src/whisper.cpp       # where g4-dictate 1.0 built it
 WHISPER_REF=${WHISPER_REF:-v1.9.6}
 SPIRV_REF=vulkan-sdk-1.4.363.0
 GKEYBIND_REF=f68105060c21bbd478f2185688022e584ecd4545
+# Models come from this commit of huggingface.co/ggerganov/whisper.cpp, checked against model_sha256
+MODEL_REV=5359861c739e955e79d9a303bcbc70fb988958b1
 
 usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; }
 say()  { printf '%s\n' "$*"; }
@@ -112,7 +114,7 @@ HOTSCRIBE_PORT=8178
 HOTSCRIBE_GPU_DEVICE=$gpu
 
 # Typing command; the text is added as the last argument. Empty = ydotool.
-# Examples: HOTSCRIBE_TYPE_CMD=wtype   HOTSCRIBE_TYPE_CMD="xdotool type --delay 3 --"
+# Examples: HOTSCRIBE_TYPE_CMD="wtype --"   HOTSCRIBE_TYPE_CMD="xdotool type --delay 3 --"
 HOTSCRIBE_TYPE_CMD=
 
 # Seconds between re-transcriptions, silence that ends a phrase, and the longest phrase.
@@ -245,6 +247,47 @@ setup_whisper() {
   else build_whisper vulkan; fi
 }
 
+# SHA256 of each model at MODEL_REV, from Hugging Face's LFS metadata
+# (https://huggingface.co/api/models/ggerganov/whisper.cpp/tree/<rev>, "lfs.oid")
+model_sha256() {
+  case $1 in
+    base-q5_1)           echo 422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898 ;;
+    base-q8_0)           echo c577b9a86e7e048a0b7eada054f4dd79a56bbfa911fbdacf900ac5b567cbb7d9 ;;
+    base)                echo 60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe ;;
+    base.en-q5_1)        echo 4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f ;;
+    base.en-q8_0)        echo a4d4a0768075e13cfd7e19df3ae2dbc4a68d37d36a7dad45e8410c9a34f8c87e ;;
+    base.en)             echo a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002 ;;
+    large-v1)            echo 7d99f41a10525d0206bddadd86760181fa920438b6b33237e3118ff6c83bb53d ;;
+    large-v2-q5_0)       echo 3a214837221e4530dbc1fe8d734f302af393eb30bd0ed046042ebf4baf70f6f2 ;;
+    large-v2-q8_0)       echo fef54e6d898246a65c8285bfa83bd1807e27fadf54d5d4e81754c47634737e8c ;;
+    large-v2)            echo 9a423fe4d40c82774b6af34115b8b935f34152246eb19e80e376071d3f999487 ;;
+    large-v3-q5_0)       echo d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1 ;;
+    large-v3-turbo-q5_0) echo 394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2 ;;
+    large-v3-turbo-q8_0) echo 317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1 ;;
+    large-v3-turbo)      echo 1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69 ;;
+    large-v3)            echo 64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2 ;;
+    medium-q5_0)         echo 19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f ;;
+    medium-q8_0)         echo 42a1ffcbe4167d224232443396968db4d02d4e8e87e213d3ee2e03095dea6502 ;;
+    medium)              echo 6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208 ;;
+    medium.en-q5_0)      echo 76733e26ad8fe1c7a5bf7531a9d41917b2adc0f20f2e4f5531688a8c6cd88eb0 ;;
+    medium.en-q8_0)      echo 43fa2cd084de5a04399a896a9a7a786064e221365c01700cea4666005218f11c ;;
+    medium.en)           echo cc37e93478338ec7700281a7ac30a10128929eb8f427dda2e865faa8f6da4356 ;;
+    small-q5_1)          echo ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb ;;
+    small-q8_0)          echo 49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f ;;
+    small)               echo 1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b ;;
+    small.en-q5_1)       echo bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30 ;;
+    small.en-q8_0)       echo 67a179f608ea6114bd3fdb9060e762b588a3fb3bd00c4387971be4d177958067 ;;
+    small.en)            echo c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d ;;
+    tiny-q5_1)           echo 818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7 ;;
+    tiny-q8_0)           echo c2085835d3f50733e2ff6e4b41ae8a2b8d8110461e18821b09a15c40c42d1cca ;;
+    tiny)                echo be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21 ;;
+    tiny.en-q5_1)        echo c77c5766f1cef09b6b7d47f21b546cbddd4157886b3b5d6d4f709e91e66c7c2b ;;
+    tiny.en-q8_0)        echo 5bc2b3860aa151a4c6e7bb095e1fcce7cf12c7b020ca08dcec0c6d018bb7dd94 ;;
+    tiny.en)             echo 921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f ;;
+    *) return 1 ;;
+  esac
+}
+
 download_model() {
   local file model
   file=$(cfg_get HOTSCRIBE_MODEL_FILE)
@@ -257,11 +300,17 @@ download_model() {
   [[ $model =~ ^[A-Za-z0-9._-]+$ && $model != *..* ]] || die "HOTSCRIBE_MODEL=$model is not a valid model name"
   file=$MODEL_DIR/ggml-$model.bin
   if [[ ! -f $file ]]; then
+    local sum
+    sum=$(model_sha256 "$model") || die "unknown model HOTSCRIBE_MODEL=$model (names: https://huggingface.co/ggerganov/whisper.cpp/tree/main); to use another model file, download it yourself and set HOTSCRIBE_MODEL_FILE"
     mkdir -p "$MODEL_DIR"
     say "downloading ggml-$model.bin"
-    # To a temporary name first, so an interrupted download is never mistaken for the model
-    curl -fL --retry 3 -o "$file.part" "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-$model.bin" \
-      || { rm -f "$file.part"; die "download failed; check HOTSCRIBE_MODEL (names: https://huggingface.co/ggerganov/whisper.cpp/tree/main)"; }
+    # To a temporary name first, so an interrupted or tampered download is never mistaken for the model
+    curl -fL --retry 3 -o "$file.part" "https://huggingface.co/ggerganov/whisper.cpp/resolve/$MODEL_REV/ggml-$model.bin" \
+      || { rm -f "$file.part"; die "download of ggml-$model.bin failed"; }
+    if ! printf '%s  %s\n' "$sum" "$file.part" | sha256sum -c --quiet - >/dev/null 2>&1; then
+      rm -f "$file.part"
+      die "ggml-$model.bin does not match its pinned SHA256 ($sum); not installing it"
+    fi
     mv "$file.part" "$file"
   fi
   say "model: $file"
