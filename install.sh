@@ -69,6 +69,11 @@ write_config() {
       sed -i 's/^HOTSCRIBE_PAUSE=0\.6$/HOTSCRIBE_PAUSE=1.0/' "$CONFIG"
       say "updated HOTSCRIBE_PAUSE to the new default 1.0 in $CONFIG"
     fi
+    # Up to 1.3 the threshold was a fixed 150, which missed quiet mics; the old default now means auto
+    if grep -qx 'HOTSCRIBE_SPEECH_RMS=150' "$CONFIG"; then
+      sed -i 's/^HOTSCRIBE_SPEECH_RMS=150$/HOTSCRIBE_SPEECH_RMS=/' "$CONFIG"
+      say "HOTSCRIBE_SPEECH_RMS now adapts to background noise (was a fixed 150) in $CONFIG"
+    fi
     return 0
   fi
   local mic='' threads='' gpu='' note=''
@@ -114,8 +119,9 @@ HOTSCRIBE_TYPE_CMD=
 HOTSCRIBE_STEP=0.4
 HOTSCRIBE_PAUSE=1.0
 HOTSCRIBE_MAX_SEG=25
-# Loudness that counts as speech. Raise it if background noise keeps phrases open.
-HOTSCRIBE_SPEECH_RMS=150
+# Loudness that counts as speech. Empty or auto = follow the background noise (works with quiet or
+# turned-down mics). A number fixes it, e.g. 150; raise a fixed value if noise keeps phrases open.
+HOTSCRIBE_SPEECH_RMS=
 
 # 1 (default) = tidy the text: no ellipses or filler words, stutters collapsed, capitals fixed. 0 = raw.
 HOTSCRIBE_CLEAN=1
