@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.3.0](https://github.com/coolguy1333/hotscribe/compare/v1.2.3...v1.3.0) (2026-12-05)
+
+
+### Features
+
+* tidy dictated text (HOTSCRIBE_CLEAN) ([e31c3f9](https://github.com/coolguy1333/hotscribe/commit/e31c3f996f1d274658f19a69bf704621ed39be8c))
+
+
+### Bug Fixes
+
+* keep mixer feeds unmuted and log audio levels per press ([acb1d5c](https://github.com/coolguy1333/hotscribe/commit/acb1d5cea22bdfa4b5cbdeb496fd0a8abb48e732))
+* reliable dictation from the hardware mic, text cleanup, level logging ([a3d9ee4](https://github.com/coolguy1333/hotscribe/commit/a3d9ee42ecc9af665731dbbaadd50d882b4331e3))
+
 ## [1.2.3](https://github.com/coolguy1333/hotscribe/compare/v1.2.2...v1.2.3) (2026-12-01)
 
 
