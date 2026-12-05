@@ -317,8 +317,45 @@ class MuteTests(unittest.TestCase):
             with open(g4.MUTED_FILE) as f:
                 saved = json.load(f)
         muted = [int(c.args[0][2]) for c in run.call_args_list]
-        self.assertEqual(sorted(muted), saved)
+        self.assertEqual(sorted(muted), [e["index"] for e in saved])
+        for e in saved:                         # remembered with its names, not just the index
+            self.assertEqual(set(e), {"index", "node", "app"})
         return muted
+
+    def run_unmute(self, saved, outputs):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(g4, "MUTED_FILE", os.path.join(d, "muted.json")), \
+                mock.patch.object(g4, "pactl_json", lambda *a: outputs), \
+                mock.patch.object(g4, "log"), \
+                mock.patch.object(g4.subprocess, "run") as run:
+            with open(g4.MUTED_FILE, "w") as f:
+                json.dump(saved, f)
+            g4.unmute_others()
+            self.assertFalse(os.path.exists(g4.MUTED_FILE))
+        return [int(c.args[0][2]) for c in run.call_args_list]
+
+    def test_unmutes_only_the_streams_we_muted(self):
+        saved = [{"index": 1, "node": "vesktop", "app": "vesktop"}, {"index": 2, "node": "Discord", "app": "Discord"},
+                 {"index": 3, "node": "gone", "app": "gone"}]
+        # 2 was reused by a stream the user muted on purpose; 3 no longer exists
+        outputs = [self.out(1, 10, "vesktop", mute=True), self.out(2, 10, "obs", mute=True)]
+        self.assertEqual(self.run_unmute(saved, outputs), [1])
+
+    def test_unmute_reads_old_index_only_files(self):
+        self.assertEqual(self.run_unmute([1, 7], [self.out(1, 10, "vesktop", mute=True)]), [1])
+
+    def test_keep_muting_runs_until_stopped(self):
+        stop, calls = threading.Event(), []
+        def fake_mute(src):
+            calls.append(src)
+            if len(calls) == 3:
+                stop.set()
+        with mock.patch.object(g4, "mute_others", fake_mute):
+            t = threading.Thread(target=g4.keep_muting, args=(self.SRC, stop, 0.01))
+            t.start()
+            t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(calls, [self.SRC] * 3)
 
     def test_mutes_apps_on_the_mic_but_not_ours_or_others(self):
         muted = self.run_mute([self.out(1, 10, "vesktop"), self.out(2, 10, g4.OWN_NODE),
@@ -492,6 +529,71 @@ class WrapperTests(unittest.TestCase):
         r, _ = self.server_args({"HOTSCRIBE_PORT": "80; rm -rf /"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("HOTSCRIBE_PORT", r.stderr)
+
+
+TCP_HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+
+
+def tcp_line(addr, port, uid, state="0A"):
+    return f"   0: {addr}:{port:04X} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000  {uid}        0 1\n"
+
+
+class ServerOwnerTests(unittest.TestCase):
+    """Audio only goes to a whisper-server run by our own user."""
+    ME = os.getuid()
+
+    def tables(self, tcp="", tcp6=""):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        paths = (os.path.join(d, "tcp"), os.path.join(d, "tcp6"))
+        for path, body in zip(paths, (tcp, tcp6)):
+            with open(path, "w") as f:
+                f.write(TCP_HEADER + body)
+        return paths
+
+    def test_own_listener(self):
+        t = self.tables(tcp_line("0100007F", 8178, self.ME) + tcp_line("0100007F", 9000, self.ME + 1))
+        self.assertEqual(g4.listener_uids(8178, t), {self.ME})
+        self.assertTrue(g4.check_server_owner(8178, t))
+
+    def test_nothing_listening_yet(self):
+        t = self.tables(tcp_line("0100007F", 8178, self.ME + 1, state="01"))   # an established connection
+        self.assertFalse(g4.check_server_owner(8178, t))
+
+    def test_other_users_listener_is_refused(self):
+        for tcp, tcp6 in ((tcp_line("0100007F", 8178, self.ME + 1), ""),
+                          (tcp_line("00000000", 8178, self.ME + 1), ""),           # 0.0.0.0 gets 127.0.0.1 too
+                          ("", tcp_line("0" * 32, 8178, self.ME + 1)),             # so does ::
+                          ("", tcp_line("0000000000000000FFFF00000100007F", 8178, self.ME + 1)),
+                          (tcp_line("0100007F", 8178, self.ME), tcp_line("0" * 32, 8178, self.ME + 1))):
+            with self.subTest(tcp=tcp, tcp6=tcp6), self.assertRaises(g4.ForeignServer):
+                g4.check_server_owner(8178, self.tables(tcp, tcp6))
+
+    def test_other_address_is_ignored(self):
+        t = self.tables(tcp_line("0100007F", 8178, self.ME) + tcp_line("0A00A8C0", 8178, self.ME + 1))
+        self.assertTrue(g4.check_server_owner(8178, t))
+
+    def test_unreadable_tables_fail_closed(self):
+        with self.assertRaises(g4.ForeignServer):
+            g4.check_server_owner(8178, ("/nonexistent/tcp", "/nonexistent/tcp6"))
+
+    def test_server_ready_and_transcribe_refuse_a_foreign_server(self):
+        def foreign(*a, **k):
+            raise g4.ForeignServer("port held by another user")
+        with mock.patch.object(g4, "check_server_owner", foreign), mock.patch.object(g4, "log") as log, \
+                mock.patch.object(g4.urllib.request, "urlopen") as urlopen:
+            self.assertFalse(g4.server_ready(timeout=1))
+            with self.assertRaises(g4.ForeignServer):
+                _real_transcribe(QUIET * 10, "")
+        urlopen.assert_not_called()
+        self.assertIn("another user", log.call_args.args[0])
+
+    def test_real_socket_of_our_own_is_accepted(self):
+        if not os.path.exists("/proc/net/tcp"):
+            self.skipTest("no /proc/net/tcp")
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeWhisper)
+        self.addCleanup(server.server_close)
+        self.assertTrue(g4.check_server_owner(server.server_port))
 
 
 class FakeWhisper(http.server.BaseHTTPRequestHandler):

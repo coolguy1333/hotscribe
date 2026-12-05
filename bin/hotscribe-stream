@@ -86,8 +86,8 @@ def log(msg, error=False):
 
 def pactl(*args):
     try:
-        return subprocess.run(["pactl", *args], capture_output=True, text=True).stdout
-    except OSError:
+        return subprocess.run(["pactl", *args], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
         return ""
 
 
@@ -112,10 +112,70 @@ def mic_source(desc):
     return name or None
 
 
+# Local addresses (as /proc/net/tcp{,6} writes them) whose listeners get connections to 127.0.0.1:
+# 127.0.0.1, 0.0.0.0, :: and ::ffff:127.0.0.1
+LOOPBACK = {"0100007F", "00000000", "0" * 32, "0000000000000000FFFF00000100007F"}
+TCP_TABLES = ("/proc/net/tcp", "/proc/net/tcp6")
+
+
+class ForeignServer(Exception):
+    """Whatever listens on the port is not ours: it must never get the mic audio."""
+
+
+def listener_uids(port, tables=TCP_TABLES):
+    """UIDs owning the sockets that listen on port and would answer a connection to 127.0.0.1.
+
+    None if the kernel's socket tables can't be read.
+    """
+    uids, readable = set(), False
+    for table in tables:
+        try:
+            with open(table) as f:
+                lines = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        readable = True
+        for line in lines:
+            # sl local_address rem_address st tx:rx tr:when retrnsmt uid ...
+            fields = line.split()
+            if len(fields) < 8 or fields[3] != "0A":       # 0A = LISTEN
+                continue
+            addr, _, hexport = fields[1].partition(":")
+            if addr.upper() in LOOPBACK and int(hexport, 16) == port:
+                uids.add(int(fields[7]))
+    return uids if readable else None
+
+
+def check_server_owner(port=None, tables=TCP_TABLES):
+    """True once our own whisper-server listens on port, False while nothing does.
+
+    Raises ForeignServer if another user's process holds the port (it could have bound it before
+    our server started), so the audio is never sent there and nothing it answers gets typed.
+    """
+    port = int(CFG["PORT"]) if port is None else port
+    uids = listener_uids(port, tables)
+    if uids is None:
+        raise ForeignServer("can't read /proc/net/tcp to check who listens on port "
+                            f"{port}; not sending audio")
+    others = uids - {os.getuid()}
+    if others:
+        raise ForeignServer(f"port {port} is held by another user (uid {', '.join(map(str, sorted(others)))}), "
+                            "not by our whisper-server; not sending audio there. "
+                            "Set HOTSCRIBE_PORT to a free port in config.env")
+    return bool(uids)
+
+
 def server_ready(timeout=20.0):
     # Audio is buffered meanwhile; a cold model load on a slow disk or CPU build can take seconds
     end = time.time() + timeout
     while time.time() < end:
+        try:
+            if not check_server_owner():
+                time.sleep(0.02)
+                continue
+        except ForeignServer as e:
+            log(str(e), error=True)
+            return False
         try:
             urllib.request.urlopen(SERVER + "/", timeout=0.2).read()
             return True
@@ -199,6 +259,9 @@ def transcribe(pcm: bytes, prompt: str) -> str:
     parts.append(f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
                  f'Content-Type: audio/wav\r\n\r\n'.encode() + buf.getvalue() + b"\r\n")
     parts.append(f"--{b}--\r\n".encode())
+    # Checked before every request: the server could have died and someone else taken the port
+    if not check_server_owner():
+        raise ForeignServer(f"nothing listens on port {CFG['PORT']} any more")
     req = urllib.request.Request(SERVER + "/inference", data=b"".join(parts),
                                  headers={"Content-Type": f"multipart/form-data; boundary={b}"})
     # Generous timeout: a long phrase on a CPU-only build can take a while
@@ -215,12 +278,31 @@ OWN_NODE = "hotscribe"
 CHAT_APPS = ("discord", "vesktop", "webcord", "armcord", "legcord", "teamspeak", "mumble")
 
 
+def stream_id(o):
+    """What identifies a source-output beyond its index, which PipeWire reuses for new streams."""
+    p = o.get("properties", {})
+    return {"node": p.get("node.name"), "app": p.get("application.name")}
+
+
 def read_muted():
+    """{index: stream_id} of the streams we muted. Files from before 1.5 hold bare indices (id None)."""
     try:
         with open(MUTED_FILE) as f:
-            return set(json.load(f))
+            data = json.load(f)
     except (OSError, ValueError):
-        return set()
+        return {}
+    muted = {}
+    for entry in data if isinstance(data, list) else []:
+        if isinstance(entry, int):
+            muted[entry] = None
+        elif isinstance(entry, dict) and isinstance(entry.get("index"), int):
+            muted[entry["index"]] = {"node": entry.get("node"), "app": entry.get("app")}
+    return muted
+
+
+def write_muted(muted):
+    with open(MUTED_FILE, "w") as f:
+        json.dump([{"index": i, **(sid or {"node": None, "app": None})} for i, sid in sorted(muted.items())], f)
 
 
 def listens_to(o, src, src_idx):
@@ -252,22 +334,41 @@ def mute_others(src):
         if (not listens_to(o, src, src_idx) or o["mute"]
                 or o["properties"].get("node.name") == OWN_NODE):
             continue
-        subprocess.run(["pactl", "set-source-output-mute", str(o["index"]), "1"])
-        muted.add(o["index"])
+        pactl("set-source-output-mute", str(o["index"]), "1")
+        muted[o["index"]] = stream_id(o)
         log(f"muted {o['properties'].get('application.name') or o['properties'].get('node.name')} ({o['index']})")
-    with open(MUTED_FILE, "w") as f:
-        json.dump(sorted(muted), f)
+    write_muted(muted)
+
+
+def keep_muting(src, stop, every=1.2):
+    """mute_others now and every few seconds (catches apps that start listening mid-hold) until stop
+    is set, in a thread so the pactl calls never hold up transcription."""
+    while True:
+        try:
+            mute_others(src)
+        except Exception as e:      # never let a pactl hiccup kill the thread silently
+            log(f"mute error: {e}")
+        if stop.wait(every):
+            return
 
 
 def unmute_others():
     """Undo mute_others(). Also run by systemd ExecStopPost, so it happens even after a crash."""
     if not os.path.exists(MUTED_FILE):
         return
-    muted = sorted(read_muted())
-    for i in muted:
-        subprocess.run(["pactl", "set-source-output-mute", str(i), "0"], stderr=subprocess.DEVNULL)
+    muted = read_muted()
+    # Only unmute a stream that is still the one we muted: its index may since belong to a new
+    # stream the user muted on purpose
+    current = {o["index"]: o for o in pactl_json("list", "source-outputs") if "index" in o}
+    done = 0
+    for i, sid in sorted(muted.items()):
+        o = current.get(i)
+        if o is None or (sid is not None and stream_id(o) != sid):
+            continue
+        pactl("set-source-output-mute", str(i), "0")
+        done += 1
     os.remove(MUTED_FILE)
-    log(f"unmuted {len(muted)} stream(s)")
+    log(f"unmuted {done} stream(s)" + (f", left {len(muted) - done} gone or replaced" if done < len(muted) else ""))
 
 
 def release_keys():
@@ -608,8 +709,12 @@ def main():
         d.done.set()
 
     threading.Thread(target=reader, daemon=True).start()
+    stop_muting = threading.Event()
+    muter = None
     if not test_cmd:
-        mute_others(src)            # after the recorder starts, so the first word isn't lost waiting on pactl
+        # After the recorder starts, so the first word isn't lost waiting on pactl
+        muter = threading.Thread(target=keep_muting, args=(src, stop_muting), daemon=True)
+        muter.start()
     ready = server_ready()
     if not ready:
         log("whisper-server not reachable (see `journalctl --user -u hotscribe-server`)", error=True)
@@ -624,8 +729,6 @@ def main():
             if not test_cmd:
                 log("recorder exited", error=True)
             break
-        if not test_cmd:
-            mute_others(src)        # catches apps that start listening mid-hold
         pause, too_long = d.phrase_over()
         if pause or too_long:
             d.end_phrase(split=too_long and not pause)
@@ -640,6 +743,9 @@ def main():
         time.sleep(0.02)
     rec.send_signal(signal.SIGINT)
     d.done.wait(1)
+    stop_muting.set()
+    if muter:
+        muter.join(12)               # pactl calls time out after 5 s each
     unmute_others()                  # unmute right away; final words are only typing
     if ready:
         d.end_phrase()
