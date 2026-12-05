@@ -213,6 +213,15 @@ its description or name exactly.
 - Typing works in a terminal but not from the hotkey: check the log for `type command ... failed`.
 - Or switch tools: `HOTSCRIBE_TYPE_CMD=wtype` on Sway/Hyprland, `"xdotool type --delay 3 --"` on X11.
 
+**Some presses type nothing:** every press ends with an `audio:` line in the log, showing the seconds of audio received,
+the median/p90/peak loudness and how many 30 ms frames passed `HOTSCRIBE_SPEECH_RMS`.
+- Fewer seconds than you held the key, or `0.0s`: the recorder got no audio. Check the mic with `pw-record`.
+- Audio received but 0 frames over the threshold: the mic delivered (near) silence. Noise suppression or gate effects
+  between the mic and hotscribe can do this, so point `HOTSCRIBE_MIC_DESC` at the hardware mic itself (see
+  `pactl list sources short`). Lower `HOTSCRIBE_SPEECH_RMS` only if your speech peaks really are close to it.
+- When you dictate from the hardware mic, mixer/effects streams that read it (`media.role=DSP`, Audio Mixer's `amx_*`)
+  are not muted, so a mixer chain or recording bus keeps working. Chat apps are still muted.
+
 **A key keeps repeating** after you let go: run `~/.local/bin/hotscribe-stream --cleanup` (or press and release that
 key). Make sure `hotscribe.service` has `KillMode=mixed` (re-run `install.sh` and `systemctl --user daemon-reload`).
 

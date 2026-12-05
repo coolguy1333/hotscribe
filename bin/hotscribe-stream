@@ -221,6 +221,10 @@ def listens_to(o, src, src_idx):
                    ("application.name", "application.process.binary", "node.name")).lower()
     if any(n in app for n in CHAT_APPS):
         return True
+    # Mixer/effects feeds (e.g. Audio Mixer's amx_fxin_*) when dictating from the hardware mic:
+    # muting them would silence the whole mixer chain (Record bus etc.), not just one app.
+    if p.get("media.role") == "DSP" or str(p.get("node.name", "")).startswith("amx_"):
+        return False
     return o["source"] == src_idx or (target is not None and target in (src, str(src_idx)))
 
 
@@ -505,11 +509,18 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: stopping.set())
     log(f"streaming from {src}")
 
+    stats = {"frames": 0, "loud": 0, "peak": 0.0, "lv": []}
+
     def reader():
         while True:
             chunk = rec.stdout.read(FRAME * 2)
             if len(chunk) < FRAME * 2:
                 break
+            lv = frame_rms(chunk)
+            stats["frames"] += 1
+            stats["loud"] += lv > SPEECH_RMS
+            stats["peak"] = max(stats["peak"], lv)
+            stats["lv"].append(lv)
             d.feed(chunk)
         d.done.set()
 
@@ -549,6 +560,10 @@ def main():
     unmute_others()                  # unmute right away; final words are only typing
     if ready:
         d.end_phrase()
+    lv = sorted(stats["lv"]) or [0]
+    log(f"audio: {stats['frames'] * FRAME / RATE:.1f}s received, level median {lv[len(lv) // 2]:.0f} "
+        f"p90 {lv[len(lv) * 9 // 10]:.0f} peak {stats['peak']:.0f}, "
+        f"{stats['loud']} frame(s) over SPEECH_RMS={SPEECH_RMS:.0f}")
     log("stopped")
     return 0
 
