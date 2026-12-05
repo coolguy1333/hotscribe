@@ -213,7 +213,7 @@ class ConfigTests(unittest.TestCase):
     def test_defaults(self):
         cfg = g4.load_config({})
         self.assertEqual(cfg["MIC_DESC"], "")
-        self.assertEqual(cfg["TYPE_CMD"], ["ydotool", "type", "--key-delay", "3", "--"])
+        self.assertEqual(cfg["TYPE_CMD"], ["ydotool", "type", "--key-delay", "3", "--escape=0", "--"])
         self.assertEqual(cfg["PORT"], "8178")
         self.assertEqual((cfg["STEP"], cfg["PAUSE"], cfg["MAX_SEG"], cfg["SPEECH_RMS"]), (0.4, 1.0, 25.0, 150.0))
         self.assertFalse(cfg["DEBUG"])
@@ -311,6 +311,7 @@ class MuteTests(unittest.TestCase):
                 mock.patch.object(g4, "pactl_json", fake_json), \
                 mock.patch.object(g4, "log"), \
                 mock.patch.object(g4.subprocess, "run") as run:
+            run.return_value.returncode = 0
             g4.mute_others(self.SRC)
             with open(g4.MUTED_FILE) as f:
                 saved = json.load(f)
@@ -338,12 +339,13 @@ class TypeCommandTests(unittest.TestCase):
         d = g4.Dictation()
         d.any_typed = any_typed
         with mock.patch.dict(g4.CFG, g4.load_config(env)), mock.patch.object(g4.subprocess, "run") as run:
+            run.return_value.returncode = 0
             d.type_words(words)
         return run.call_args[0][0] if run.called else None
 
     def test_ydotool_by_default(self):
         self.assertEqual(self.typed({}, ["hello", "world"]),
-                         ["ydotool", "type", "--key-delay", "3", "--", "hello world"])
+                         ["ydotool", "type", "--key-delay", "3", "--escape=0", "--", "hello world"])
 
     def test_override_with_wtype(self):
         self.assertEqual(self.typed({"HOTSCRIBE_TYPE_CMD": "wtype"}, ["hi"], any_typed=True), ["wtype", " hi"])
@@ -365,6 +367,7 @@ class TypeCommandTests(unittest.TestCase):
         # A stop signal for the streamer must not kill the typer between key-down and key-up
         d = g4.Dictation()
         with mock.patch.object(g4.subprocess, "run") as run:
+            run.return_value.returncode = 0
             d.type_words(["hi"])
         self.assertTrue(run.call_args.kwargs.get("start_new_session"))
 
@@ -372,6 +375,7 @@ class TypeCommandTests(unittest.TestCase):
 class ReleaseKeysTests(unittest.TestCase):
     def released(self, env):
         with mock.patch.dict(g4.CFG, g4.load_config(env)), mock.patch.object(g4.subprocess, "run") as run:
+            run.return_value.returncode = 0
             g4.release_keys()
         return run.call_args[0][0] if run.called else None
 
@@ -550,6 +554,15 @@ class ListensToTests(unittest.TestCase):
         lt = g4.listens_to
         self.assertFalse(lt(self.out(5, **{"node.name": "amx_fxin_c1-5"}), self.MIC, 5))
         self.assertFalse(lt(self.out(5, **{"node.name": "fx", "media.role": "DSP"}), self.MIC, 5))
+
+
+class AsciiTextTests(unittest.TestCase):
+    def test_ascii(self):
+        a = g4.ascii_text
+        self.assertEqual(a("Don\u2019t \u201cquote\u201d me \u2014 caf\u00e9\u2026 na\u00efve"),
+                         "Don't \"quote\" me - cafe... naive")
+        self.assertEqual(a("It's 50% done (maybe) - okay!"), "It's 50% done (maybe) - okay!")
+        self.assertEqual(a("emoji \U0001f600 gone"), "emoji  gone")
 
 
 class CleanTextTests(unittest.TestCase):
