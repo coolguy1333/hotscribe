@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.1](https://github.com/coolguy1333/hotscribe/compare/v1.3.0...v1.3.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* type curly quotes, dashes and accents; never press Enter on "\n" ([2ff4eb2](https://github.com/coolguy1333/hotscribe/commit/2ff4eb2d31de235679d0c43a87044c54bafc15d4))
+* type curly quotes, dashes and accents; never press Enter on backslash-n ([c0743da](https://github.com/coolguy1333/hotscribe/commit/c0743dac41a9cb13be66556483c54e267adc9321))
+
 ## [1.3.0](https://github.com/coolguy1333/hotscribe/compare/v1.2.3...v1.3.0) (2026-12-05)
 
 
