@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.4.0](https://github.com/coolguy1333/hotscribe/compare/v1.3.1...v1.4.0) (2026-12-05)
+
+
+### Features
+
+* adapt the speech threshold to background noise ([1b52905](https://github.com/coolguy1333/hotscribe/commit/1b529053063f223db7033a94340c4bb81a2d1bc7))
+* adapt the speech threshold to background noise ([9a3b48a](https://github.com/coolguy1333/hotscribe/commit/9a3b48a65cf79ace5142a9bde0c47b2c2fb0bb0b))
+
 ## [1.3.1](https://github.com/coolguy1333/hotscribe/compare/v1.3.0...v1.3.1) (2026-12-05)
 
 
