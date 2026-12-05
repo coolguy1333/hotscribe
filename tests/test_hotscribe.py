@@ -497,7 +497,10 @@ class WrapperTests(unittest.TestCase):
 
     def test_server_defaults(self):
         r, model = self.server_args({})
-        threads = max(1, os.cpu_count() // 2)
+        # hotscribe-server halves `nproc` (the CPUs this process may use). os.cpu_count() counts
+        # every CPU, which differs in a container or under a CPU limit, as on the CI runner.
+        nproc = int(subprocess.run(["nproc"], capture_output=True, text=True, check=True).stdout)
+        threads = max(1, nproc // 2)
         self.assertEqual(r.stdout.split(), ["GPU=unset", "--host", "127.0.0.1", "--port", "8178", "-m", model,
                                             "-l", "en", "-t", str(threads), "--no-timestamps"])
 
