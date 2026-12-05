@@ -9,11 +9,11 @@ whisper-server.
 
 Settings come from the environment (~/.config/hotscribe/config.env via systemd).
 """
-import array, difflib, io, json, math, os, re, shlex, signal, subprocess, sys, threading, time, urllib.request, uuid, wave
+import array, difflib, unicodedata, io, json, math, os, re, shlex, signal, subprocess, sys, threading, time, urllib.request, uuid, wave
 
 RATE = 16000
 FRAME = 480                 # 30 ms
-DEFAULT_TYPE_CMD = "ydotool type --key-delay 3 --"
+DEFAULT_TYPE_CMD = "ydotool type --key-delay 3 --escape=0 --"   # escape off: "\\n" must not press Enter
 # Older names from g4-dictate 1.0, still honoured when the new one is unset
 LEGACY = {"MIC_DESC": "G4_MIC_DESC", "TYPE_CMD": "G4_TYPE_CMD", "DEBUG": "G4_DEBUG",
           "TEST_AUDIO_CMD": "G4_TEST_AUDIO_CMD"}
@@ -170,6 +170,19 @@ def clean_text(text):
     if out:
         out[-1] = out[-1].rstrip(",;:") or out[-1]
     return " ".join(out)
+
+
+TYPOGRAPHY = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'", "\u2032": "'",
+                            "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u2033": '"',
+                            "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2212": "-",
+                            "\u2026": "...", "\u00a0": " ", "\u202f": " ", "\u2009": " "})
+
+
+def ascii_text(s):
+    """What ydotool can type: it only knows US-ASCII keys and silently skips everything else,
+    so "Don\u2019t" would come out as "Dont" and "caf\u00e9" as "caf"."""
+    s = unicodedata.normalize("NFKD", s.translate(TYPOGRAPHY))
+    return "".join(c for c in s if c in "\n\t" or " " <= c <= "~")
 
 
 def transcribe(pcm: bytes, prompt: str) -> str:
@@ -386,12 +399,18 @@ class Dictation:
 
     # --- typing ---
     def type_text(self, s):
+        if os.path.basename(CFG["TYPE_CMD"][0]) == "ydotool":
+            s = ascii_text(s)
         try:
             # Own session: a Ctrl+C or stop signal for us must never kill it between a
             # key-down and its key-up, which leaves that key repeating
-            subprocess.run(CFG["TYPE_CMD"] + [s], stderr=subprocess.DEVNULL, start_new_session=True)
+            r = subprocess.run(CFG["TYPE_CMD"] + [s], stderr=subprocess.PIPE, start_new_session=True)
         except OSError as e:
             log(f"type command {CFG['TYPE_CMD'][0]!r} failed: {e}", error=True)
+            return False
+        if r.returncode:
+            err = r.stderr.decode(errors="replace").strip().splitlines()
+            log(f"type command {CFG['TYPE_CMD'][0]!r} failed (exit {r.returncode}): {err[-1] if err else ''}", error=True)
             return False
         self.any_typed = True
         # Dictated text only goes to the log in debug mode

@@ -178,7 +178,7 @@ with spaces go in double quotes, and an empty value means the default.
 | `HOTSCRIBE_THREADS` | half of the CPU threads | CPU threads for whisper |
 | `HOTSCRIBE_PORT` | `8178` | Port for whisper-server (127.0.0.1 only) |
 | `HOTSCRIBE_GPU_DEVICE` | first GPU | GPU index for Vulkan or CUDA |
-| `HOTSCRIBE_TYPE_CMD` | `ydotool type --key-delay 3 --` | Typing command; the text is added as the last argument. E.g. `wtype` (wlroots compositors like Sway and Hyprland) or `"xdotool type --delay 3 --"` (X11). `G4_TYPE_CMD` also works. |
+| `HOTSCRIBE_TYPE_CMD` | `ydotool type --key-delay 3 --escape=0 --` | Typing command; the text is added as the last argument. With ydotool, text is converted to plain ASCII first (curly quotes, dashes, accents), since ydotool skips other characters. E.g. `wtype` (wlroots compositors like Sway and Hyprland) or `"xdotool type --delay 3 --"` (X11). `G4_TYPE_CMD` also works. |
 | `HOTSCRIBE_STEP` | `0.4` | Seconds between re-transcriptions |
 | `HOTSCRIBE_PAUSE` | `1.0` | Seconds of silence that end a phrase |
 | `HOTSCRIBE_MAX_SEG` | `25` | Longest phrase in seconds (whisper's window is 30 s) |
