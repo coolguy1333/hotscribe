@@ -183,6 +183,7 @@ with spaces go in double quotes, and an empty value means the default.
 | `HOTSCRIBE_PAUSE` | `1.0` | Seconds of silence that end a phrase |
 | `HOTSCRIBE_MAX_SEG` | `25` | Longest phrase in seconds (whisper's window is 30 s) |
 | `HOTSCRIBE_SPEECH_RMS` | `150` | Loudness that counts as speech; raise it if background noise keeps phrases open |
+| `HOTSCRIBE_CLEAN` | on | Tidies the text: no ellipses or fillers (um, uh, comma-set "you know"/"like"), stutters collapsed, "i" and sentence capitals fixed. `0` types whisper's raw text |
 | `HOTSCRIBE_DEBUG` | off | `1` logs every hypothesis and the typed text |
 | `HOTSCRIBE_MODEL_FILE` | | Full path to a model file, instead of `HOTSCRIBE_MODEL` |
 | `HOTSCRIBE_WHISPER_SERVER` | `~/.local/share/hotscribe/whisper-server` | A `whisper-server` binary to use instead of the one `install.sh` built |
