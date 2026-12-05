@@ -174,11 +174,11 @@ with spaces go in double quotes, and an empty value means the default.
 |---|---|---|
 | `HOTSCRIBE_MIC_DESC` | system default source | PipeWire source to record, by description (as in your sound settings) or name (`pactl list sources short`). `G4_MIC_DESC` still works. |
 | `HOTSCRIBE_LANGUAGE` | `en` | Spoken language code, or `auto` to detect it |
-| `HOTSCRIBE_MODEL` | `large-v3-turbo-q5_0` | Whisper model; re-run `./install.sh` after changing it to download it. Smaller: `small-q5_1`, `base.en`, `tiny.en` ([all names](https://huggingface.co/ggerganov/whisper.cpp/tree/main)) |
+| `HOTSCRIBE_MODEL` | `large-v3-turbo-q5_0` | Whisper model; re-run `./install.sh` after changing it to download it (checked against a pinned SHA256). Smaller: `small-q5_1`, `base.en`, `tiny.en` ([all names](https://huggingface.co/ggerganov/whisper.cpp/tree/main)) |
 | `HOTSCRIBE_THREADS` | half of the CPU threads | CPU threads for whisper |
 | `HOTSCRIBE_PORT` | `8178` | Port for whisper-server (127.0.0.1 only) |
 | `HOTSCRIBE_GPU_DEVICE` | first GPU | GPU index for Vulkan or CUDA |
-| `HOTSCRIBE_TYPE_CMD` | `ydotool type --key-delay 3 --escape=0 --` | Typing command; the text is added as the last argument. With ydotool, text is converted to plain ASCII first (curly quotes, dashes, accents), since ydotool skips other characters. E.g. `wtype` (wlroots compositors like Sway and Hyprland) or `"xdotool type --delay 3 --"` (X11). `G4_TYPE_CMD` also works. |
+| `HOTSCRIBE_TYPE_CMD` | `ydotool type --key-delay 3 --escape=0 --` | Typing command; the text is added as the last argument. With ydotool, text is converted to plain ASCII first (curly quotes, dashes, accents), since ydotool skips other characters. E.g. `"wtype --"` (wlroots compositors like Sway and Hyprland) or `"xdotool type --delay 3 --"` (X11). `G4_TYPE_CMD` also works. |
 | `HOTSCRIBE_STEP` | `0.4` | Seconds between re-transcriptions |
 | `HOTSCRIBE_PAUSE` | `1.0` | Seconds of silence that end a phrase |
 | `HOTSCRIBE_MAX_SEG` | `25` | Longest phrase in seconds (whisper's window is 30 s) |
@@ -190,7 +190,7 @@ with spaces go in double quotes, and an empty value means the default.
 
 The log is in `$XDG_RUNTIME_DIR/hotscribe/log` (cleared at logout). Dictated text is only logged with
 `HOTSCRIBE_DEBUG=1`. To change the 5-minute cap, add a drop-in with `systemctl --user edit hotscribe.service` that sets
-`RuntimeMaxSec=` (and the same, plus 30 s, on `hotscribe-server.service`).
+`RuntimeMaxSec=` (and the same, plus 60 s, on `hotscribe-server.service`).
 
 ## Troubleshooting
 
@@ -211,7 +211,7 @@ its description or name exactly.
 - Permission errors on `/dev/uinput`: add yourself to `input` (`sudo usermod -aG input $USER`), then log out and back in.
   If that's not enough, `install.sh` prints a udev rule that gives the `input` group access to `/dev/uinput`.
 - Typing works in a terminal but not from the hotkey: check the log for `type command ... failed`.
-- Or switch tools: `HOTSCRIBE_TYPE_CMD=wtype` on Sway/Hyprland, `"xdotool type --delay 3 --"` on X11.
+- Or switch tools: `HOTSCRIBE_TYPE_CMD="wtype --"` on Sway/Hyprland, `"xdotool type --delay 3 --"` on X11.
 
 **Some presses type nothing:** every press ends with an `audio:` line in the log, showing the seconds of audio received,
 the median/p90/peak loudness and how many 30 ms frames passed the speech threshold (and what it was).
