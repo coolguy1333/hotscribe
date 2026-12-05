@@ -7,5 +7,6 @@ StopWhenUnneeded=yes
 # Model, language, threads, port and GPU come from config.env
 EnvironmentFile=-%h/.config/hotscribe/config.env
 ExecStart=%h/.local/bin/hotscribe-server
-# Backstop: never outlive the longest possible session
-RuntimeMaxSec=330
+# Backstop: never outlive the longest possible session (hotscribe.service: 300 s cap
+# + 30 s stop timeout), with room for a slow final transcription
+RuntimeMaxSec=360
