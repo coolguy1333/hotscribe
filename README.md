@@ -16,6 +16,8 @@ model is only loaded while you dictate.
 - **Mutes you elsewhere:** while you dictate, every other app recording from the mic (Discord and so on) is muted at
   stream level, and unmuted afterwards. The unmute also runs as `ExecStopPost`, so you can't get stuck muted.
 - **Any hotkey:** push-to-talk (start on press, stop on release) or toggle (press to start, press again to stop).
+- **Optional tray icon and Settings window:** see at a glance whether you're dictating, click to start or stop, and
+  change the settings without editing `config.env` ([Tray icon and Settings window](#tray-icon-and-settings-window)).
 
 Measured on one machine (RTX 5080, Ryzen 9 9950X3D, Vulkan, `large-v3-turbo` q5_0): ~860 MB VRAM, ~5% average GPU, ~17%
 of one CPU core and ~420 MB RAM while dictating, nothing while idle apart from `ydotoold` (~2 MB). Your numbers will
@@ -52,6 +54,18 @@ For `--cpu` you can leave out the Vulkan packages (`shaderc`/`glslc` and the hea
 toolkit (`nvcc`) instead. `install.sh` checks all of this and prints the install command for anything missing; it never
 runs `sudo` itself.
 
+**Optional, for the tray icon and Settings window:** PySide6 (Qt for Python). Dictation works without it.
+
+| Distro | Command |
+|---|---|
+| Arch | `sudo pacman -S --needed pyside6` |
+| Fedora | `sudo dnf install python3-pyside6` |
+| Debian 13, Ubuntu 26.04 and newer | `sudo apt install python3-pyside6.qtwidgets python3-pyside6.qtsvg` |
+| Older Debian/Ubuntu (no PySide6 packages), others | `sudo apt install python3-venv`, then `python3 -m venv ~/.local/share/hotscribe/venv && ~/.local/share/hotscribe/venv/bin/pip install PySide6-Essentials` |
+
+`hotscribe-tray` uses that venv by itself when the system Python has no PySide6 (plain `pip install --user` is blocked
+on current Debian and Ubuntu).
+
 Debian 12 and Ubuntu 22.04 ship ydotool 0.1.x. If typing doesn't work with it, use `wtype` or `xdotool` instead (see
 `HOTSCRIBE_TYPE_CMD`).
 
@@ -73,6 +87,9 @@ cd hotscribe
 3. downloads the model from `HOTSCRIBE_MODEL` to `~/.local/share/whisper/`
 4. links `bin/` into `~/.local/bin` and `systemd/` into `~/.config/systemd/user`
 5. enables `ydotool.service` and checks that ydotool can work (the `input` group and `/dev/uinput`)
+6. if PySide6 is installed: links `hotscribe-tray`, adds a "hotscribe" app menu entry and starts the tray at login
+   (`~/.config/autostart/hotscribe-tray.desktop`). Without PySide6 it prints the install command and carries on;
+   `--no-tray` skips this step (and removes the tray entries an earlier run added)
 
 Keep the cloned directory: the links point into it. Then set up a hotkey.
 
@@ -99,7 +116,8 @@ makepkg -si
 hotscribe-install       # as your user: builds whisper.cpp, downloads the model, sets up the units
 ```
 
-The package puts the files in `/usr/share/hotscribe`. Before removing it with `pacman -R hotscribe`, run
+The package puts the files in `/usr/share/hotscribe` and adds a "hotscribe" app menu entry for the tray (install the
+optional `pyside6` to use it). Before removing it with `pacman -R hotscribe`, run
 `hotscribe-install --uninstall`.
 
 ### Upgrading from g4-dictate 1.0
@@ -165,16 +183,63 @@ libevdev and libxkbcommon.
 Merge the printed lines into `/etc/gkeybind.yml`, then `sudo systemctl restart gkeybind`. An AUR update of gkeybind
 replaces the patched binary; if releasing the key stops ending dictation, run `./install.sh --gkeybind` again.
 
+## Tray icon and Settings window
+
+`hotscribe-tray` (needs PySide6, see [Requirements](#requirements)) puts a microphone in your panel's tray:
+
+| Icon | Meaning |
+|---|---|
+| grey microphone | idle |
+| red | dictating |
+| orange | finishing: typing the last words after you let go |
+| grey with a yellow warning sign | something is wrong: the last dictation failed, whisper-server isn't built or the model isn't downloaded. The tooltip says which. |
+
+Left-click starts or stops dictation (like `hotscribe toggle`). The menu has **Start/Stop dictation**, **Settings…**,
+**Open log** and **Quit**. `install.sh` starts the tray at login; start it now from the app menu or with
+`hotscribe-tray &`. Running it again, or `hotscribe settings`, opens the Settings window of the running tray. Without a
+running tray, `hotscribe settings` opens just the window.
+
+**Settings** edits `~/.config/hotscribe/config.env` (see [Configuration](#configuration) for what each setting does):
+
+- **Microphone:** your PipeWire sources by name, or System default. A saved mic that's unplugged right now stays
+  selected.
+- **Language:** a code like `en` or `de`, or `auto`. You can type any code.
+- **Model:** the models `install.sh` knows; downloaded ones are marked. **Download** fetches the selected one with its
+  checksum checked (`install.sh --download-model`), with progress.
+- **Typing tool:** ydotool (the default), wtype, xdotool or your own command.
+- **Clean up text**, **Pause that ends a phrase**, **Speech loudness** (Auto or a fixed number).
+- **Advanced:** CPU threads, GPU device, port, step, longest phrase, debug logging, and a model file or whisper-server
+  of your own.
+- **Start the tray when I log in** adds or removes the autostart entry.
+
+Values are checked with the same rules dictation uses, and problems show in red under the field; nothing is saved
+until they're fixed. **Save** changes only the lines you changed and keeps your comments and any other lines.
+**Restore defaults** fills in the defaults (Save to keep them). Changes apply from the next dictation; nothing restarts.
+
+**Showing the tray.** KDE Plasma and most X11 panels show it as is. Elsewhere:
+
+- **Hyprland:** a bar with a tray (e.g. waybar with the `tray` module), and in `hyprland.conf`
+  `exec-once = ~/.local/bin/hotscribe-tray --autostart` (Hyprland doesn't run `~/.config/autostart` by itself;
+  `--autostart` waits for the bar and does nothing if a tray already runs).
+- **Sway:** add the `tray` module to waybar (swaybar has a tray too), and in `~/.config/sway/config`
+  `exec ~/.local/bin/hotscribe-tray --autostart`.
+- **GNOME:** install and enable the "AppIndicator and KStatusNotifierItem Support" extension (package
+  `gnome-shell-extension-appindicator` on Arch, Debian, Ubuntu and Fedora; Ubuntu has it on by default), then log out
+  and back in.
+
+Without a tray, `hotscribe-tray` says so and opens the Settings window instead.
+
 ## Configuration
 
-Everything is in `~/.config/hotscribe/config.env`, which both units load. Changes apply from the next dictation. Values
-with spaces go in double quotes, and an empty value means the default.
+Everything is in `~/.config/hotscribe/config.env`, which both units load. Edit it by hand or with the
+[Settings window](#tray-icon-and-settings-window). Changes apply from the next dictation. Values with spaces go in
+double quotes, and an empty value means the default.
 
 | Setting | Default | What it does |
 |---|---|---|
 | `HOTSCRIBE_MIC_DESC` | system default source | PipeWire source to record, by description (as in your sound settings) or name (`pactl list sources short`). `G4_MIC_DESC` still works. |
 | `HOTSCRIBE_LANGUAGE` | `en` | Spoken language code, or `auto` to detect it |
-| `HOTSCRIBE_MODEL` | `large-v3-turbo-q5_0` | Whisper model; re-run `./install.sh` after changing it to download it (checked against a pinned SHA256). Smaller: `small-q5_1`, `base.en`, `tiny.en` ([all names](https://huggingface.co/ggerganov/whisper.cpp/tree/main)) |
+| `HOTSCRIBE_MODEL` | `large-v3-turbo-q5_0` | Whisper model; after changing it, download it with `./install.sh --download-model` (or Download in Settings; checked against a pinned SHA256). Smaller: `small-q5_1`, `base.en`, `tiny.en` ([all names](https://huggingface.co/ggerganov/whisper.cpp/tree/main)) |
 | `HOTSCRIBE_THREADS` | half of the CPU threads | CPU threads for whisper |
 | `HOTSCRIBE_PORT` | `8178` | Port for whisper-server (127.0.0.1 only) |
 | `HOTSCRIBE_GPU_DEVICE` | first GPU | GPU index for Vulkan or CUDA |
@@ -234,6 +299,9 @@ used. Check that `vulkaninfo --summary` (from `vulkan-tools`) lists your GPU; if
 than one GPU, set `HOTSCRIBE_GPU_DEVICE`. Without a usable GPU, run `./install.sh --cpu` and set a smaller
 `HOTSCRIBE_MODEL` such as `base.en` or `small-q5_1`.
 
+**No tray icon:** see [Showing the tray](#tray-icon-and-settings-window). `hotscribe-tray` in a terminal prints why it
+can't start (for example the PySide6 install command).
+
 **`whisper-server not reachable`**: the server didn't start within 20 s. `journalctl --user -u hotscribe-server -b`
 says why (missing model, port in use, ...). Make sure `HOTSCRIBE_PORT` is free.
 
@@ -243,17 +311,22 @@ says why (missing model, port in use, ...). Make sure `HOTSCRIBE_PORT` is free.
 ./install.sh --uninstall
 ```
 
-This stops dictation and removes the links and units `install.sh` made. It leaves your config, the models and the
-whisper.cpp build in place and prints their paths so you can delete them, and reminds you to remove your hotkey.
+This stops dictation, quits the tray and removes the links, units, app menu entry and autostart entry `install.sh`
+made. It leaves your config, the models and the whisper.cpp build (and the PySide6 venv, if you made one) in place and
+prints their paths so you can delete them, and reminds you to remove your hotkey.
 
 ## Files
 
 | Path | What it is |
 |---|---|
-| `bin/hotscribe` | `start` / `stop` / `toggle`, what your hotkey calls |
+| `bin/hotscribe` | `start` / `stop` / `toggle`, what your hotkey calls, and `settings` |
 | `bin/hotscribe-stream` | The dictation process (Python, standard library only) |
 | `bin/hotscribe-server` | Starts whisper-server with the settings from `config.env` |
+| `bin/hotscribe-tray` | Tray icon and Settings window (optional, PySide6) |
 | `bin/g4-dictate` | The old name of `hotscribe`, for existing bindings |
+| `lib/hotscribe_common.py` | Setting rules and `config.env` editing, shared by `hotscribe-stream` and the tray (standard library only) |
+| `icons/` | Tray icons (idle, dictating, finishing, error) and the app icon |
+| `desktop/hotscribe.desktop` | App menu entry; `install.sh` makes the menu and autostart entries from it |
 | `systemd/` | User units: `hotscribe.service` and `hotscribe-server.service` |
 | `gkeybind/release-actions.patch` | Adds `gN_release` actions to gkeybind |
 | `gkeybind/gkeybind.example.yml` | Example gkeybind bindings |
@@ -264,7 +337,7 @@ whisper.cpp build in place and prints their paths so you can delete them, and re
 ## Testing
 
 ```sh
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v   # the tray tests build the windows offscreen if PySide6 is installed
 shellcheck bin/hotscribe bin/hotscribe-server bin/g4-dictate install.sh packaging/build-release.sh
 packaging/build-release.sh   # release files from the committed tree, into dist/
 ```
