@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the Linux release files in dist/ and checks them:
-#   hotscribe-vX.Y.Z-linux.tar.gz  bin/, lib/, systemd/, gkeybind/, install.sh, README.md, LICENSE, version.txt
+#   hotscribe-vX.Y.Z-linux.tar.gz  bin/, lib/, systemd/, icons/, desktop/, gkeybind/, install.sh,
+#                                  README.md, LICENSE, version.txt
 #   SHA256SUMS                     checksum of the tarball
 #   PKGBUILD                       packaging/PKGBUILD with the version and checksum filled in
 # Usage: packaging/build-release.sh [vX.Y.Z]   (default: version.txt; must match it)
@@ -19,12 +20,14 @@ version=${version#v}
 
 name=hotscribe-v$version
 tarball=$name-linux.tar.gz
-contents=(bin lib systemd gkeybind install.sh README.md LICENSE version.txt)
-required=(bin/hotscribe bin/hotscribe-stream bin/hotscribe-server bin/g4-dictate lib/hotscribe_common.py
-          systemd/hotscribe.service systemd/hotscribe-server.service
+contents=(bin lib systemd icons desktop gkeybind install.sh README.md LICENSE version.txt)
+required=(bin/hotscribe bin/hotscribe-stream bin/hotscribe-server bin/hotscribe-tray bin/g4-dictate
+          lib/hotscribe_common.py systemd/hotscribe.service systemd/hotscribe-server.service
+          icons/hotscribe.svg icons/hotscribe-idle.svg icons/hotscribe-dictating.svg
+          icons/hotscribe-finishing.svg icons/hotscribe-error.svg desktop/hotscribe.desktop
           gkeybind/release-actions.patch gkeybind/gkeybind.example.yml
           install.sh README.md LICENSE version.txt)
-executables=(bin/hotscribe bin/hotscribe-stream bin/hotscribe-server bin/g4-dictate install.sh)
+executables=(bin/hotscribe bin/hotscribe-stream bin/hotscribe-server bin/hotscribe-tray bin/g4-dictate install.sh)
 
 rm -rf dist
 mkdir -p dist
@@ -51,7 +54,15 @@ grep -q "^pkgver=$version\$" dist/PKGBUILD || die "PKGBUILD pkgver not set"
 grep -q "^sha256sums=('$sum')\$" dist/PKGBUILD || die "PKGBUILD checksum not set"
 (cd dist && sha256sum -c --quiet SHA256SUMS)
 "$root/install.sh" --help > /dev/null || die "install.sh --help failed"
-python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$root/bin/hotscribe-stream" || die "hotscribe-stream does not parse"
+for f in bin/hotscribe-stream bin/hotscribe-tray lib/hotscribe_common.py; do
+  python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$root/$f" || die "$f does not parse"
+done
+# hotscribe-stream and hotscribe-tray find lib/ next to bin/; the tray's --help works without PySide6
+python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import hotscribe_common' "$root/lib" \
+  || die "lib/hotscribe_common.py does not import"
+python3 -I "$root/bin/hotscribe-tray" --help > /dev/null || die "hotscribe-tray --help failed"
+[[ $("$root/install.sh" --list-models | wc -l) -gt 30 ]] || die "install.sh --list-models lists no models"
+if command -v desktop-file-validate > /dev/null; then desktop-file-validate "$root/desktop/hotscribe.desktop"; fi
 bash -n "$root/bin/hotscribe" && bash -n "$root/bin/hotscribe-server" && bash -n "$root/install.sh"
 
 echo "built and checked:"
