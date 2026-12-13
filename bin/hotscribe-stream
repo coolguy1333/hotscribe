@@ -13,53 +13,17 @@ import array, collections, difflib, unicodedata, io, json, math, os, re, shlex, 
 
 RATE = 16000
 FRAME = 480                 # 30 ms
-DEFAULT_TYPE_CMD = "ydotool type --key-delay 3 --escape=0 --"   # escape off: "\\n" must not press Enter
-# Older names from g4-dictate 1.0, still honoured when the new one is unset
-LEGACY = {"MIC_DESC": "G4_MIC_DESC", "TYPE_CMD": "G4_TYPE_CMD", "DEBUG": "G4_DEBUG",
-          "TEST_AUDIO_CMD": "G4_TEST_AUDIO_CMD"}
-NUMBERS = {                 # name: (default, minimum)
-    "STEP": (0.4, 0.05),    # seconds between re-transcriptions
-    "PAUSE": (1.0, 0.1),    # silence that ends a phrase
-    "MAX_SEG": (25.0, 2.0), # force a phrase break before whisper's 30 s window
-    "SPEECH_RMS": (None, 1.0),   # frame loudness (s16 RMS) that counts as speech; None/"auto" = adaptive
-}
+# Setting rules and config.env handling, shared with hotscribe-tray (lib/ next to bin/ in the repo,
+# the release and the Arch package; ~/.local/bin/hotscribe-stream is a symlink, so follow it first)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+from hotscribe_common import DEFAULT_TYPE_CMD, LEGACY, NUMBERS, setting  # noqa: E402
+import hotscribe_common  # noqa: E402
+
 _config_errors = []
 
 
-def setting(env, name, default=""):
-    """HOTSCRIBE_<name>, else its 1.0 G4_ name, else default. Empty counts as unset."""
-    for key in ("HOTSCRIBE_" + name, LEGACY.get(name)):
-        if key and env.get(key, "").strip():
-            return env[key].strip()
-    return default
-
-
 def load_config(env):
-    cfg = {"MIC_DESC": setting(env, "MIC_DESC"),          # PipeWire source description or name; "" = default source
-           "TYPE_CMD": shlex.split(setting(env, "TYPE_CMD", DEFAULT_TYPE_CMD)),
-           "DEBUG": setting(env, "DEBUG") not in ("", "0"),
-           "CLEAN": setting(env, "CLEAN", "1").lower() not in ("0", "off", "no", "false"),   # tidy up the text
-           "TEST_AUDIO_CMD": setting(env, "TEST_AUDIO_CMD"),   # testing: raw s16 16 kHz mono on stdout
-           "PORT": setting(env, "PORT", "8178")}
-    if not cfg["TYPE_CMD"]:
-        cfg["TYPE_CMD"] = shlex.split(DEFAULT_TYPE_CMD)
-    if not cfg["PORT"].isdigit():
-        _config_errors.append(f"HOTSCRIBE_PORT={cfg['PORT']!r} is not a number, using 8178")
-        cfg["PORT"] = "8178"
-    for name, (default, minimum) in NUMBERS.items():
-        raw = setting(env, name)
-        if default is None and raw.lower() == "auto":
-            raw = ""
-        try:
-            value = float(raw) if raw else default
-            if value is not None and not value >= minimum:
-                raise ValueError
-        except ValueError:
-            _config_errors.append(f"HOTSCRIBE_{name}={raw!r} is not a number >= {minimum}, "
-                                  f"using {'auto' if default is None else default}")
-            value = default
-        cfg[name] = value
-    return cfg
+    return hotscribe_common.load_config(env, _config_errors)
 
 
 CFG = load_config(os.environ)

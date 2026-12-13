@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the Linux release files in dist/ and checks them:
-#   hotscribe-vX.Y.Z-linux.tar.gz  bin/, systemd/, gkeybind/, install.sh, README.md, LICENSE, version.txt
+#   hotscribe-vX.Y.Z-linux.tar.gz  bin/, lib/, systemd/, gkeybind/, install.sh, README.md, LICENSE, version.txt
 #   SHA256SUMS                     checksum of the tarball
 #   PKGBUILD                       packaging/PKGBUILD with the version and checksum filled in
 # Usage: packaging/build-release.sh [vX.Y.Z]   (default: version.txt; must match it)
@@ -19,8 +19,8 @@ version=${version#v}
 
 name=hotscribe-v$version
 tarball=$name-linux.tar.gz
-contents=(bin systemd gkeybind install.sh README.md LICENSE version.txt)
-required=(bin/hotscribe bin/hotscribe-stream bin/hotscribe-server bin/g4-dictate
+contents=(bin lib systemd gkeybind install.sh README.md LICENSE version.txt)
+required=(bin/hotscribe bin/hotscribe-stream bin/hotscribe-server bin/g4-dictate lib/hotscribe_common.py
           systemd/hotscribe.service systemd/hotscribe-server.service
           gkeybind/release-actions.patch gkeybind/gkeybind.example.yml
           install.sh README.md LICENSE version.txt)

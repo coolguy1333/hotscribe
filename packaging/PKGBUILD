@@ -25,7 +25,7 @@ sha256sums=('SKIP')
 package() {
   cd "hotscribe-v$pkgver"
   install -d "$pkgdir/usr/share/hotscribe" "$pkgdir/usr/bin"
-  cp -r bin systemd gkeybind install.sh version.txt "$pkgdir/usr/share/hotscribe/"
+  cp -r bin lib systemd gkeybind install.sh version.txt "$pkgdir/usr/share/hotscribe/"
   install -Dm644 README.md "$pkgdir/usr/share/doc/hotscribe/README.md"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/hotscribe/LICENSE"
   ln -s /usr/share/hotscribe/install.sh "$pkgdir/usr/bin/hotscribe-install"
