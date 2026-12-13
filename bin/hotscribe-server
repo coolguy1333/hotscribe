@@ -17,10 +17,16 @@ if [[ -z $threads ]]; then
 fi
 
 die() { echo "hotscribe-server: $*" >&2; exit 1; }
+[[ $model =~ ^[A-Za-z0-9._-]+$ && $model != *..* ]] || die "HOTSCRIBE_MODEL is not a valid model name: '$model'"
 [[ -x $server ]] || die "whisper-server not found at $server; run install.sh"
 [[ -f $model_file ]] || die "model not found at $model_file; run install.sh to download it"
-[[ $port =~ ^[0-9]+$ ]] || die "HOTSCRIBE_PORT must be a number, got '$port'"
-[[ $threads =~ ^[0-9]+$ ]] || die "HOTSCRIBE_THREADS must be a number, got '$threads'"
+# The same rules as lib/hotscribe_common.py (hotscribe-stream and the Settings window)
+if ! [[ $port =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+  die "HOTSCRIBE_PORT must be a port number from 1 to 65535, got '$port'"
+fi
+if ! [[ $threads =~ ^[0-9]+$ ]] || (( 10#$threads < 1 )); then
+  die "HOTSCRIBE_THREADS must be a whole number of at least 1, got '$threads'"
+fi
 
 if [[ -n ${HOTSCRIBE_GPU_DEVICE:-} ]]; then
   export GGML_VK_VISIBLE_DEVICES=$HOTSCRIBE_GPU_DEVICE CUDA_VISIBLE_DEVICES=$HOTSCRIBE_GPU_DEVICE

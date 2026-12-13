@@ -533,6 +533,17 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("HOTSCRIBE_PORT", r.stderr)
 
+    def test_server_rejects_values_whisper_cant_use(self):
+        for env, name in (({"HOTSCRIBE_PORT": "70000"}, "HOTSCRIBE_PORT"), ({"HOTSCRIBE_PORT": "0"}, "HOTSCRIBE_PORT"),
+                          ({"HOTSCRIBE_THREADS": "0"}, "HOTSCRIBE_THREADS"),
+                          ({"HOTSCRIBE_MODEL": "../../x"}, "HOTSCRIBE_MODEL")):
+            r, _ = self.server_args(env)
+            self.assertEqual(r.returncode, 1, env)
+            self.assertIn(name, r.stderr)
+        r, _ = self.server_args({"HOTSCRIBE_PORT": "08080", "HOTSCRIBE_THREADS": "08"})   # not octal
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
 
 TCP_HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
 
