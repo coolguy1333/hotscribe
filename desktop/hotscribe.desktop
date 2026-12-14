@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=hotscribe
+GenericName=Dictation
+Comment=Tray icon and settings for hotscribe live dictation
+Exec=hotscribe-tray
+Icon=hotscribe
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=dictation;speech;voice;whisper;transcribe;
+StartupNotify=false

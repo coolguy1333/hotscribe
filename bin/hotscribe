@@ -2,6 +2,7 @@
 # hotscribe: start, stop or toggle dictation. Your hotkey calls this.
 #   start / stop  push-to-talk: run start on key press and stop on key release
 #   toggle        press-only hotkeys: one press starts, the next press stops
+#   settings      open the settings window (needs PySide6, see README: Tray icon)
 # hotscribe.service requires hotscribe-server.service, which has
 # StopWhenUnneeded=yes, so the model always exits when dictation ends.
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
@@ -17,5 +18,6 @@ case "${1:-}" in
       deactivating) exit 0 ;;
       *) exec systemctl --user start --no-block "$unit" ;;
     esac ;;
-  *) echo "usage: $(basename "$0") start|stop|toggle" >&2; exit 2 ;;
+  settings) exec "$(dirname "$(readlink -f "$0")")/hotscribe-tray" --settings ;;
+  *) echo "usage: $(basename "$0") start|stop|toggle|settings" >&2; exit 2 ;;
 esac

@@ -1,0 +1,820 @@
+#!/usr/bin/env python3
+"""hotscribe tray icon and settings window (optional; needs PySide6).
+
+  hotscribe-tray              tray icon: shows whether dictation runs, click to start or stop it
+  hotscribe-tray --settings   open the settings window (in the running tray if there is one)
+  hotscribe-tray --quit       quit the running tray
+
+Dictation itself never needs this: hotscribe.service runs without it.
+"""
+import fcntl, os, re, shlex, signal, socket, subprocess, sys, time
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+REPO = os.path.dirname(BIN)
+sys.path.insert(0, os.path.join(REPO, "lib"))
+import hotscribe_common as hc  # noqa: E402
+
+INSTALL = os.path.join(REPO, "install.sh")
+ICONS = os.path.join(REPO, "icons")
+RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "hotscribe")
+LOG = os.path.join(RUN, "log")
+SOCKET = os.path.join(RUN, "tray.sock")
+VENV_PYTHON = os.path.join(hc.DATA_DIR, "hotscribe", "venv", "bin", "python")
+UNITS = ("hotscribe.service", "hotscribe-server.service")
+USAGE = __doc__.split("\n\n")[1]
+
+
+# --- single instance (standard library, so --quit works without PySide6) ---------------
+
+def send(command, timeout=2.0):
+    """Send command to the running tray. True if one answered."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(SOCKET)
+            s.sendall(command.encode() + b"\n")
+            return s.recv(16).startswith(b"ok")
+    except OSError:
+        return False
+
+
+def take_instance_lock():
+    """The lock only the tray holds; None if another tray has it (it may still be starting)."""
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(RUN, "tray.lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def listen():
+    try:
+        os.unlink(SOCKET)          # left by a tray that crashed; we hold the lock, so it's not live
+    except FileNotFoundError:
+        pass
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+    old = os.umask(0o177)
+    try:
+        s.bind(SOCKET)
+    finally:
+        os.umask(old)
+    s.listen(4)
+    s.setblocking(False)
+    return s
+
+
+# --- desktop entries ---------------------------------------------------------------------
+
+def entry_text(autostart):
+    with open(os.path.join(REPO, "desktop", "hotscribe.desktop")) as f:
+        template = f.read()
+    return hc.desktop_entry(template, os.path.join(BIN, "hotscribe-tray"),
+                            os.path.join(ICONS, "hotscribe.svg"), autostart)
+
+
+def write_entry(path, autostart):
+    if os.path.exists(path) and not hc.is_managed(path):
+        print(f"left {path} alone: it wasn't made by hotscribe", file=sys.stderr)
+        return False
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(entry_text(autostart))
+    os.replace(tmp, path)
+    return True
+
+
+def set_autostart(on):
+    if on:
+        return write_entry(hc.AUTOSTART_PATH, True)
+    if os.path.exists(hc.AUTOSTART_PATH) and hc.is_managed(hc.AUTOSTART_PATH):
+        os.unlink(hc.AUTOSTART_PATH)
+    return True
+
+
+def install_entries():
+    """install.sh: the app menu entry, and the autostart entry on the first install. Later runs keep
+    the user's choice (the Settings checkbox removes the autostart entry) and only refresh paths."""
+    first = not os.path.exists(hc.APP_ENTRY_PATH)
+    if write_entry(hc.APP_ENTRY_PATH, False):
+        print(f"menu entry: {hc.APP_ENTRY_PATH}")
+    if first or hc.is_managed(hc.AUTOSTART_PATH):
+        if write_entry(hc.AUTOSTART_PATH, True):
+            print(f"tray starts at login: {hc.AUTOSTART_PATH} (untick it in Settings to stop that)")
+    if not send("ping"):
+        print("start the tray now: hotscribe-tray &   (or from the app menu)")
+
+
+# --- PySide6 ---------------------------------------------------------------------------------
+
+def pyside_hint():
+    ids = ""
+    try:
+        with open("/etc/os-release") as f:
+            ids = " ".join(re.findall(r'^(?:ID|ID_LIKE)="?([^"\n]*)', f.read(), re.M))
+    except OSError:
+        pass
+    venv = (f"python3 -m venv {os.path.dirname(os.path.dirname(VENV_PYTHON))} && "
+            f"{os.path.dirname(VENV_PYTHON)}/pip install PySide6-Essentials")
+    words = ids.split()
+    if {"arch", "manjaro", "endeavouros", "cachyos"} & set(words):
+        return "sudo pacman -S --needed pyside6 qt6-svg"
+    if {"fedora", "rhel", "nobara"} & set(words):
+        return "sudo dnf install python3-pyside6"
+    if {"debian", "ubuntu"} & set(words):
+        return ("sudo apt install python3-pyside6.qtwidgets python3-pyside6.qtsvg\n"
+                f"(Debian 13, Ubuntu 26.04 and newer; older releases: {venv})")
+    return venv
+
+
+def import_qt():
+    try:
+        from PySide6 import QtCore, QtGui, QtWidgets
+    except ImportError:
+        if os.path.realpath(sys.executable) != os.path.realpath(VENV_PYTHON) and os.access(VENV_PYTHON, os.X_OK):
+            os.execv(VENV_PYTHON, [VENV_PYTHON, os.path.realpath(__file__), *sys.argv[1:]])
+        sys.exit("hotscribe-tray needs PySide6. Install it with:\n" + pyside_hint())
+    return QtCore, QtGui, QtWidgets
+
+
+# --- helpers that don't need Qt ----------------------------------------------------------------
+
+def list_models():
+    try:
+        out = subprocess.run([INSTALL, "--list-models"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        out = ""
+    return out.split()
+
+
+def microphones():
+    try:
+        out = subprocess.run(["pactl", "-f", "json", "list", "sources"], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        out = ""
+    return hc.parse_sources(out)
+
+
+def kill_tree(pid):
+    """SIGTERM pid and everything it started (install.sh -> curl)."""
+    children = {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                with open(f"/proc/{d}/stat") as f:
+                    ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+                children.setdefault(ppid, []).append(int(d))
+            except (OSError, ValueError, IndexError):
+                pass
+    todo, seen = [pid], []
+    while todo:
+        p = todo.pop()
+        seen.append(p)
+        todo += children.get(p, [])
+    for p in seen:
+        try:
+            os.kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+# --- the Qt part -------------------------------------------------------------------------------
+
+def qt_ui():
+    """The Qt classes (built on first use, so the parts above work without PySide6)."""
+    QtCore, QtGui, QtWidgets = import_qt()
+    Qt = QtCore.Qt
+
+    def load_icon(state):
+        """The state's SVG, drawn with QtSvg if there, else through Qt's SVG image plugin, else a theme icon."""
+        path = os.path.join(ICONS, f"hotscribe-{state}.svg")
+        try:
+            from PySide6.QtSvg import QSvgRenderer
+            renderer = QSvgRenderer(path)
+            if renderer.isValid():
+                icon = QtGui.QIcon()
+                for size in (16, 22, 24, 32, 48, 64, 128):
+                    pix = QtGui.QPixmap(size, size)
+                    pix.fill(Qt.transparent)
+                    painter = QtGui.QPainter(pix)
+                    renderer.render(painter)
+                    painter.end()
+                    icon.addPixmap(pix)
+                return icon
+        except ImportError:
+            pass
+        icon = QtGui.QIcon(path)
+        if not icon.pixmap(22, 22).isNull():
+            return icon
+        theme = {"dictating": "media-record", "finishing": "media-playback-pause",
+                 "error": "dialog-error"}.get(state, "audio-input-microphone")
+        icon = QtGui.QIcon.fromTheme(theme, QtGui.QIcon.fromTheme("audio-input-microphone"))
+        if not icon.isNull():
+            return icon
+        # No SVG support and no icon theme: a dot in the state's colour still tells the states apart
+        pix = QtGui.QPixmap(64, 64)
+        pix.fill(Qt.transparent)
+        painter = QtGui.QPainter(pix)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setPen(QtGui.QPen(QtGui.QColor("#ffffff"), 3))
+        painter.setBrush(QtGui.QColor({"dictating": "#d32f2f", "finishing": "#e65100",
+                                       "error": "#fbc02d"}.get(state, "#455a64")))
+        painter.drawEllipse(4, 4, 56, 56)
+        painter.end()
+        return QtGui.QIcon(pix)
+
+    class Settings(QtWidgets.QWidget):
+        saved = QtCore.Signal(str)
+
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle("hotscribe settings")
+            self.setWindowIcon(load_icon("idle"))
+            self.errors, self.download = {}, None
+            outer = QtWidgets.QVBoxLayout(self)
+            form = QtWidgets.QFormLayout()
+            outer.addLayout(form)
+
+            row = self.add_row
+            self.mic = QtWidgets.QComboBox()
+            row(form, "Microphone", self.mic, "MIC_DESC", "PipeWire source to record from")
+            self.language = QtWidgets.QComboBox()
+            self.language.setEditable(True)
+            for code, name in hc.LANGUAGES:
+                self.language.addItem(f"{code} ({name})")
+            row(form, "Language", self.language, "LANGUAGE",
+                "Spoken language, or auto to detect it. Models ending in .en only do English.")
+
+            model_box = QtWidgets.QWidget()
+            ml = QtWidgets.QHBoxLayout(model_box)
+            ml.setContentsMargins(0, 0, 0, 0)
+            self.model = QtWidgets.QComboBox()
+            self.model.currentIndexChanged.connect(self.model_changed)
+            self.get_model = QtWidgets.QPushButton("Download")
+            self.get_model.clicked.connect(self.download_model)
+            ml.addWidget(self.model, 1)
+            ml.addWidget(self.get_model)
+            row(form, "Model", model_box, "MODEL",
+                "Whisper model in ~/.local/share/whisper. large-v3-turbo-q5_0 is the most accurate; "
+                "small-q5_1, base.en or tiny.en for weak GPUs or CPU only.")
+            self.progress = QtWidgets.QProgressBar()
+            self.progress.hide()
+            form.addRow("", self.progress)
+
+            type_box = QtWidgets.QWidget()
+            tl = QtWidgets.QHBoxLayout(type_box)
+            tl.setContentsMargins(0, 0, 0, 0)
+            self.type_tool = QtWidgets.QComboBox()
+            self.type_tool.addItem("ydotool (default)", "")
+            for tool, cmd in hc.TYPE_TOOLS.items():
+                self.type_tool.addItem(tool, cmd)
+            self.type_tool.addItem("Custom command", None)
+            self.type_cmd = QtWidgets.QLineEdit()
+            self.type_cmd.setPlaceholderText("command; the text is added as the last argument")
+            self.type_tool.currentIndexChanged.connect(
+                lambda: self.type_cmd.setVisible(self.type_tool.currentData() is None))
+            tl.addWidget(self.type_tool)
+            tl.addWidget(self.type_cmd, 1)
+            row(form, "Typing tool", type_box, "TYPE_CMD", "Program that types the text into the focused window")
+
+            self.clean = QtWidgets.QCheckBox("Tidy the text: no fillers or ellipses, stutters collapsed")
+            row(form, "Clean up text", self.clean, "CLEAN")
+            self.pause = QtWidgets.QLineEdit()
+            row(form, "Pause that ends a phrase (s)", self.pause, "PAUSE")
+            rms_box = QtWidgets.QWidget()
+            rl = QtWidgets.QHBoxLayout(rms_box)
+            rl.setContentsMargins(0, 0, 0, 0)
+            self.rms_auto = QtWidgets.QCheckBox("Auto")
+            self.rms = QtWidgets.QLineEdit()
+            self.rms.setPlaceholderText("e.g. 150")
+            self.rms_auto.toggled.connect(lambda on: self.rms.setEnabled(not on))
+            rl.addWidget(self.rms_auto)
+            rl.addWidget(self.rms, 1)
+            row(form, "Speech loudness", rms_box, "SPEECH_RMS",
+                "Auto follows the background noise. A number fixes the level (frame RMS); "
+                "raise it if noise keeps phrases open.")
+
+            self.adv_button = QtWidgets.QToolButton()
+            self.adv_button.setText("Advanced")
+            self.adv_button.setCheckable(True)
+            self.adv_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            self.adv_button.setArrowType(Qt.RightArrow)
+            self.adv_button.setStyleSheet("QToolButton { border: none; }")
+            outer.addWidget(self.adv_button)
+            self.advanced = QtWidgets.QWidget()
+            adv = QtWidgets.QFormLayout(self.advanced)
+            adv.setContentsMargins(16, 0, 0, 0)
+            self.adv_button.toggled.connect(self.show_advanced)
+            self.advanced.hide()
+            outer.addWidget(self.advanced)
+            self.threads = QtWidgets.QLineEdit()
+            self.threads.setPlaceholderText("half of the CPU threads")
+            row(adv, "CPU threads", self.threads, "THREADS")
+            self.gpu = QtWidgets.QLineEdit()
+            self.gpu.setPlaceholderText("first GPU")
+            row(adv, "GPU device", self.gpu, "GPU_DEVICE", "Vulkan or CUDA GPU index, e.g. 0 or 0,1")
+            self.port = QtWidgets.QLineEdit()
+            row(adv, "Port", self.port, "PORT", "Local port for whisper-server (127.0.0.1 only)")
+            self.step = QtWidgets.QLineEdit()
+            row(adv, "Step (s)", self.step, "STEP", "Seconds between re-transcriptions")
+            self.max_seg = QtWidgets.QLineEdit()
+            row(adv, "Longest phrase (s)", self.max_seg, "MAX_SEG")
+            self.debug = QtWidgets.QCheckBox("Log every hypothesis and the typed text")
+            row(adv, "Debug logging", self.debug, "DEBUG")
+            self.model_file = self.path_field(adv, "Model file", "MODEL_FILE", "Use this .bin instead of the model")
+            self.server = self.path_field(adv, "whisper-server", "WHISPER_SERVER", "Use this whisper-server binary")
+
+            self.autostart = QtWidgets.QCheckBox("Start the tray when I log in")
+            outer.addWidget(self.autostart)
+            self.status = QtWidgets.QLabel()
+            self.status.setWordWrap(True)
+            outer.addWidget(self.status)
+            buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel
+                                                 | QtWidgets.QDialogButtonBox.RestoreDefaults)
+            buttons.accepted.connect(self.save)
+            buttons.rejected.connect(self.close)
+            buttons.button(QtWidgets.QDialogButtonBox.RestoreDefaults).clicked.connect(self.restore_defaults)
+            outer.addWidget(buttons)
+            self.load()
+
+        def add_row(self, layout, label, widget, key, tip=""):
+            """label: widget, with a red line under it for what's wrong with the value."""
+            box = QtWidgets.QVBoxLayout()
+            box.setSpacing(2)
+            box.addWidget(widget)
+            err = QtWidgets.QLabel()
+            err.setStyleSheet("color: #d32f2f")
+            err.setWordWrap(True)
+            err.hide()
+            box.addWidget(err)
+            self.errors[key] = err
+            if tip:
+                widget.setToolTip(tip)
+            layout.addRow(label, box)
+
+        def path_field(self, layout, label, key, tip):
+            box = QtWidgets.QWidget()
+            bl = QtWidgets.QHBoxLayout(box)
+            bl.setContentsMargins(0, 0, 0, 0)
+            edit = QtWidgets.QLineEdit()
+            edit.setPlaceholderText("default")
+            browse = QtWidgets.QPushButton("Browse…")
+            browse.clicked.connect(lambda: edit.setText(
+                QtWidgets.QFileDialog.getOpenFileName(self, label, edit.text() or os.path.expanduser("~"))[0]
+                or edit.text()))
+            bl.addWidget(edit, 1)
+            bl.addWidget(browse)
+            self.add_row(layout, label, box, key, tip)
+            if key == "MODEL_FILE":
+                edit.textChanged.connect(self.model_changed)
+            return edit
+
+        def show_advanced(self, on):
+            self.advanced.setVisible(on)
+            self.adv_button.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
+            self.adjustSize()
+
+        # --- values <-> widgets ---
+
+        def load(self):
+            self.env = hc.read_config()
+            values = {name: hc.effective(self.env, name)[0] for name in hc.SETTINGS}
+            self.fill_models(values["MODEL"] or hc.DEFAULT_MODEL)
+            self.set_values(values)
+            self.autostart.setChecked(hc.autostart_enabled())
+            self.loaded = self.values()       # only fields the user changes get written
+            self.loaded_autostart = self.autostart.isChecked()
+            self.status.setText("" if os.path.exists(hc.CONFIG_PATH) else
+                                f"{hc.CONFIG_PATH} doesn't exist yet; Save creates it.")
+
+        def fill_models(self, current):
+            names = list_models()
+            if current not in names:
+                names.insert(0, current)
+            have = {n for n in names if os.path.isfile(os.path.join(hc.MODEL_DIR, f"ggml-{n}.bin"))}
+            self.model.blockSignals(True)
+            self.model.clear()
+            for n in names:
+                self.model.addItem(f"{n}  (downloaded)" if n in have else n, n)
+            self.model.blockSignals(False)
+
+        def set_values(self, v):
+            self.mic.clear()
+            self.mic.addItem("System default", "")
+            mics = microphones()
+            descs = [d for _, d in mics]
+            for name, desc in mics:
+                # MIC_DESC matches the description or the name; use the name when two share a description
+                self.mic.addItem(desc, desc if descs.count(desc) == 1 else name)
+            i = self.mic.findData(v["MIC_DESC"])
+            if i < 0:
+                i = next((n for n, (name, _) in enumerate(mics, 1) if name == v["MIC_DESC"]), -1)
+            if i < 0:                    # saved but not plugged in: keep it
+                self.mic.addItem(f"{v['MIC_DESC']} (not connected)", v["MIC_DESC"])
+                i = self.mic.count() - 1
+            self.mic.setCurrentIndex(i)
+            lang = v["LANGUAGE"] or "en"
+            i = next((n for n, (code, _) in enumerate(hc.LANGUAGES) if code == lang), -1)
+            if i >= 0:
+                self.language.setCurrentIndex(i)
+            else:
+                self.language.setEditText(lang)
+            i = self.model.findData(v["MODEL"] or hc.DEFAULT_MODEL)
+            if i < 0:
+                self.fill_models(v["MODEL"] or hc.DEFAULT_MODEL)
+                i = self.model.findData(v["MODEL"] or hc.DEFAULT_MODEL)
+            self.model.setCurrentIndex(i)
+            cmd = v["TYPE_CMD"]
+            i = 0 if cmd in ("", hc.DEFAULT_TYPE_CMD) else self.type_tool.findData(cmd)
+            if i < 0:
+                i = self.type_tool.count() - 1
+                self.type_cmd.setText(cmd)
+            self.type_tool.setCurrentIndex(i)
+            self.type_cmd.setVisible(self.type_tool.currentData() is None)
+            self.clean.setChecked(v["CLEAN"].lower() not in ("0", "off", "no", "false"))
+            self.pause.setText(v["PAUSE"] or hc.DEFAULTS["PAUSE"])
+            auto = v["SPEECH_RMS"].lower() in ("", "auto")
+            self.rms_auto.setChecked(auto)
+            self.rms.setText("" if auto else v["SPEECH_RMS"])
+            self.rms.setEnabled(not auto)
+            self.threads.setText(v["THREADS"])
+            self.gpu.setText(v["GPU_DEVICE"])
+            self.port.setText(v["PORT"] or hc.DEFAULT_PORT)
+            self.step.setText(v["STEP"] or hc.DEFAULTS["STEP"])
+            self.max_seg.setText(v["MAX_SEG"] or hc.DEFAULTS["MAX_SEG"])
+            self.debug.setChecked(v["DEBUG"] not in ("", "0"))
+            self.model_file.setText(v["MODEL_FILE"])
+            self.server.setText(v["WHISPER_SERVER"])
+            self.model_changed()
+
+        def values(self):
+            tool = self.type_tool.currentData()
+            return {
+                "MIC_DESC": self.mic.currentData() or "",
+                "LANGUAGE": self.language.currentText().strip().split(" ")[0],
+                "MODEL": self.model.currentData() or "",
+                "TYPE_CMD": self.type_cmd.text().strip() if tool is None else tool,
+                "CLEAN": "1" if self.clean.isChecked() else "0",
+                "PAUSE": self.pause.text().strip(),
+                "SPEECH_RMS": "" if self.rms_auto.isChecked() else self.rms.text().strip(),
+                "THREADS": self.threads.text().strip(),
+                "GPU_DEVICE": self.gpu.text().strip(),
+                "PORT": self.port.text().strip(),
+                "STEP": self.step.text().strip(),
+                "MAX_SEG": self.max_seg.text().strip(),
+                "DEBUG": "1" if self.debug.isChecked() else "",
+                "MODEL_FILE": self.model_file.text().strip(),
+                "WHISPER_SERVER": self.server.text().strip(),
+            }
+
+        def restore_defaults(self):
+            self.set_values({**{k: "" for k in hc.SETTINGS}, **hc.DEFAULTS})
+            self.status.setText("Defaults filled in; Save to keep them.")
+
+        # --- model download ---
+
+        def model_downloaded(self):
+            name = self.model.currentData() or ""
+            return os.path.isfile(os.path.join(hc.MODEL_DIR, f"ggml-{name}.bin"))
+
+        def model_changed(self, *_):
+            custom_file = bool(self.model_file.text().strip()) if hasattr(self, "model_file") else False
+            self.get_model.setVisible(self.download is None and not custom_file and not self.model_downloaded())
+            self.model.setEnabled(not custom_file and self.download is None)
+            self.model.setToolTip("Model file (Advanced) is set and used instead" if custom_file else "")
+
+        def download_model(self):
+            name = self.model.currentData()
+            if self.download is not None or not name:
+                return
+            self.download = QtCore.QProcess(self)
+            self.download.setProgram(INSTALL)
+            self.download.setArguments([f"--download-model={name}"])
+            self.download.setProcessChannelMode(QtCore.QProcess.MergedChannels)
+            self.download.readyRead.connect(self.download_output)
+            self.download.finished.connect(lambda code, _status: self.download_done(name, code))
+            self.download_log = ""
+            self.progress.setRange(0, 0)
+            self.progress.setFormat(f"downloading {name}… %p%")
+            self.progress.show()
+            self.model_changed()
+            self.download.start()
+
+        def download_output(self):
+            text = bytes(self.download.readAll()).decode(errors="replace")
+            self.download_log = (self.download_log + text)[-2000:]
+            pct = re.findall(r"(\d+(?:\.\d+)?)%", text)
+            if pct:
+                self.progress.setRange(0, 1000)
+                self.progress.setValue(int(float(pct[-1]) * 10))
+
+        def download_done(self, name, code):
+            self.download = None
+            self.progress.hide()
+            self.fill_models(name)
+            self.model.setCurrentIndex(self.model.findData(name))
+            self.model_changed()
+            if code == 0 and self.model_downloaded():
+                self.status.setText(f"Downloaded {name}.")
+            else:
+                last = [line for line in re.split(r"[\r\n]+", self.download_log) if line.strip()]
+                self.status.setText(f"Download of {name} failed: {last[-1] if last else f'exit code {code}'}")
+
+        def cancel_download(self):
+            if self.download is not None:
+                proc, name = self.download, self.model.currentData()
+                kill_tree(proc.processId())
+                proc.waitForFinished(3000)
+                try:
+                    os.unlink(os.path.join(hc.MODEL_DIR, f"ggml-{name}.bin.part"))
+                except OSError:
+                    pass
+
+        # --- save ---
+
+        def check(self):
+            values, bad = self.values(), []
+            env_now = hc.read_config()
+            for key, label in self.errors.items():
+                err = hc.validate(key, values.get(key, ""))
+                legacy = hc.LEGACY.get(key)
+                if not err and not values.get(key) and legacy and env_now.get(legacy, "").strip():
+                    err = f"{legacy} in config.env still sets this; remove that line to use the default"
+                label.setText(err or "")
+                label.setVisible(bool(err))
+                if err:
+                    bad.append(key)
+            extra = {}
+            if self.type_tool.currentData() is None and not values["TYPE_CMD"]:
+                extra["TYPE_CMD"] = "enter the command, or pick a tool"
+            if values["MODEL_FILE"] and not os.path.isfile(os.path.expanduser(values["MODEL_FILE"])):
+                extra["MODEL_FILE"] = "file not found"
+            server = os.path.expanduser(values["WHISPER_SERVER"])
+            if server and not (os.path.isfile(server) and os.access(server, os.X_OK)):
+                extra["WHISPER_SERVER"] = "not an executable file"
+            for key, err in extra.items():
+                if key not in bad:
+                    self.errors[key].setText(err)
+                    self.errors[key].show()
+                    bad.append(key)
+            if set(bad) & {"THREADS", "GPU_DEVICE", "PORT", "STEP", "MAX_SEG", "DEBUG", "MODEL_FILE",
+                           "WHISPER_SERVER"}:
+                self.adv_button.setChecked(True)
+            return values, bad
+
+        def save(self):
+            values, bad = self.check()
+            if bad:
+                self.status.setText("Fix the fields marked in red; nothing was saved.")
+                return
+            changes = {hc.PREFIX + k: v for k, v in values.items() if v != self.loaded[k]}
+            if (changes.get(hc.PREFIX + "MODEL") and not values["MODEL_FILE"] and not self.model_downloaded()
+                    and QtWidgets.QMessageBox.question(
+                        self, "hotscribe", f"{values['MODEL']} isn't downloaded yet, so dictation won't start "
+                        "until it is. Save anyway?") != QtWidgets.QMessageBox.Yes):
+                return
+            try:
+                if changes and not os.path.exists(hc.CONFIG_PATH):
+                    r = subprocess.run([INSTALL, "--write-config"], capture_output=True, text=True, timeout=30)
+                    if r.returncode or not os.path.exists(hc.CONFIG_PATH):
+                        raise OSError(r.stderr.strip() or f"install.sh --write-config failed ({r.returncode})")
+                if changes:
+                    hc.write_env_file(hc.CONFIG_PATH, changes)
+                if self.autostart.isChecked() != self.loaded_autostart:
+                    set_autostart(self.autostart.isChecked())
+            except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+                self.status.setText(f"Couldn't save: {e}")
+                return
+            self.saved.emit("Settings saved. They apply from the next dictation (one that's running keeps "
+                            "its settings); nothing needs a restart." if changes else "Nothing changed.")
+            self.close()
+
+        def closeEvent(self, event):
+            self.cancel_download()
+            super().closeEvent(event)
+
+    class Tray(QtCore.QObject):
+        LABELS = {hc.IDLE: "idle", hc.DICTATING: "dictating", hc.FINISHING: "finishing the last words",
+                  hc.ERROR: "error"}
+
+        def __init__(self, app, show_tray):
+            super().__init__()
+            self.app, self.window, self.state, self.detail = app, None, None, ""
+            self.icons = {s: load_icon(s) for s in self.LABELS}
+            self.tray = None
+            if show_tray:
+                self.tray = QtWidgets.QSystemTrayIcon(self.icons[hc.IDLE], self)
+                menu = QtWidgets.QMenu()
+                self.toggle_action = menu.addAction("Start dictation", self.toggle)
+                menu.addAction("Settings…", self.open_settings)
+                menu.addAction("Open log", self.open_log)
+                menu.addSeparator()
+                menu.addAction("Quit", app.quit)
+                self.menu = menu
+                self.tray.setContextMenu(menu)
+                self.tray.activated.connect(self.activated)
+                self.tray.show()
+            self.proc = None
+            self.timer = QtCore.QTimer(self)
+            self.timer.timeout.connect(self.poll)
+            self.timer.start(500)
+            app.aboutToQuit.connect(self.shutdown)
+            self.poll()
+
+        def shutdown(self):
+            """Stop polling and drop the icon, menu and window while QApplication still exists: Python
+            otherwise destroys them in any order at exit, which can crash in Qt."""
+            self.timer.stop()
+            if self.proc is not None:
+                self.proc.kill()
+                self.proc.waitForFinished(1000)
+            if self.window is not None:
+                self.window.close()
+            if self.tray is not None:
+                self.tray.hide()
+                self.tray.setContextMenu(None)
+                self.menu.deleteLater()
+                self.tray.deleteLater()
+                self.tray = None
+            QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
+
+        def poll(self):
+            if self.proc is not None:
+                return
+            self.proc = QtCore.QProcess(self)
+            self.proc.finished.connect(self.polled)
+            self.proc.errorOccurred.connect(lambda err: err == QtCore.QProcess.FailedToStart and self.polled())
+            self.proc.start("systemctl", ["--user", "show", "-p", "ActiveState", "--value", *UNITS])
+
+        def polled(self, *_):
+            proc, self.proc = self.proc, None
+            if proc is None:
+                return
+            out = bytes(proc.readAllStandardOutput()).decode(errors="replace").split()
+            proc.deleteLater()
+            main = out[0] if len(out) == 2 else "unknown"
+            server = out[1] if len(out) == 2 else ""
+            problems = hc.setup_problems(hc.read_config())
+            if main == "unknown":
+                problems.insert(0, "can't reach the systemd user manager (systemctl --user)")
+            elif main == "failed" or server == "failed":
+                problems.insert(0, "the last dictation failed; see Open log or journalctl --user -u hotscribe")
+            state = hc.tray_state(main, problems)
+            detail = problems[0] if state == hc.ERROR and problems else ""
+            if (state, detail) != (self.state, self.detail):
+                self.state, self.detail = state, detail
+                self.show_state()
+
+        def show_state(self):
+            if not self.tray:
+                return
+            self.tray.setIcon(self.icons[self.state])
+            self.tray.setToolTip(f"hotscribe: {self.LABELS[self.state]}" + (f"\n{self.detail}" if self.detail else ""))
+            running = self.state in (hc.DICTATING, hc.FINISHING)
+            self.toggle_action.setText("Stop dictation" if running else "Start dictation")
+            self.toggle_action.setEnabled(self.state != hc.FINISHING)
+
+        def activated(self, reason):
+            if reason == QtWidgets.QSystemTrayIcon.Trigger:
+                self.toggle()
+
+        def toggle(self):
+            QtCore.QProcess.startDetached(os.path.join(BIN, "hotscribe"), ["toggle"])
+
+        def open_log(self):
+            if not os.path.exists(LOG):
+                self.notify("No log yet: it's written when dictation runs.")
+                return
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(LOG))
+
+        def notify(self, text):
+            if self.tray and self.tray.supportsMessages():
+                self.tray.showMessage("hotscribe", text, self.icons[hc.IDLE], 5000)
+            else:
+                QtWidgets.QMessageBox.information(None, "hotscribe", text)
+
+        def open_settings(self):
+            if self.window is None:
+                self.window = Settings()
+                self.window.saved.connect(self.notify)
+                self.window.setAttribute(Qt.WA_DeleteOnClose)
+                self.window.destroyed.connect(self.settings_closed)
+            self.window.show()
+            self.window.raise_()
+            self.window.activateWindow()
+
+        def settings_closed(self):
+            self.window = None
+            if not self.tray:
+                self.app.quit()
+
+    return type("UI", (), {"QtCore": QtCore, "QtGui": QtGui, "QtWidgets": QtWidgets, "Settings": Settings,
+                           "Tray": Tray, "load_icon": staticmethod(load_icon)})
+
+
+def run_qt(args):
+    ui = qt_ui()
+    QtCore, QtWidgets, Tray = ui.QtCore, ui.QtWidgets, ui.Tray
+    app = QtWidgets.QApplication(sys.argv[:1])
+    app.setApplicationName("hotscribe")
+    app.setDesktopFileName("hotscribe")
+    app.setQuitOnLastWindowClosed(False)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+
+    if "--settings" in args:              # no tray running (main() checked): just the window
+        tray = Tray(app, show_tray=False)
+        tray.open_settings()
+        code = app.exec()
+        tray.shutdown()
+        app.shutdown()
+        return code
+
+    # A tray host (waybar, the GNOME extension) can come up after us at login; give it a moment
+    deadline = time.monotonic() + (20 if "--autostart" in args else 0)
+    while not QtWidgets.QSystemTrayIcon.isSystemTrayAvailable() and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.5)
+    available = QtWidgets.QSystemTrayIcon.isSystemTrayAvailable()
+    tray = Tray(app, show_tray=available)
+
+    server = listen()
+    notifier = QtCore.QSocketNotifier(server.fileno(), QtCore.QSocketNotifier.Read)
+
+    def command():
+        try:
+            conn, _ = server.accept()
+        except OSError:
+            return
+        with conn:
+            conn.settimeout(1)
+            try:
+                line = conn.recv(64).decode(errors="replace").strip()
+                conn.sendall(b"ok\n")
+            except OSError:
+                return
+        if line == "settings":
+            tray.open_settings()
+        elif line == "quit":
+            app.quit()
+    notifier.activated.connect(command)
+
+    if not available:
+        # Not modal: a nested event loop would swallow a quit sent over the socket meanwhile
+        box = QtWidgets.QMessageBox(
+            QtWidgets.QMessageBox.Warning, "hotscribe",
+            "There's no system tray to show the hotscribe icon in.\n\n"
+            "GNOME: install and enable the \"AppIndicator and KStatusNotifierItem Support\" extension.\n"
+            "Hyprland or Sway: add a tray to your bar (waybar: the \"tray\" module).\n\n"
+            "Opening Settings instead; dictation works without the tray.")
+        box.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        box.show()
+        tray.open_settings()
+    code = app.exec()
+    tray.shutdown()
+    try:
+        os.unlink(SOCKET)
+    except OSError:
+        pass
+    app.shutdown()              # tear Qt down now, not during interpreter exit
+    return code
+
+
+def main(args):
+    if "-h" in args or "--help" in args:
+        print(USAGE)
+        return 0
+    known = {"--settings", "--quit", "--autostart", "--install-entries"}
+    if set(args) - known:
+        print(USAGE, file=sys.stderr)
+        return 2
+    if "--install-entries" in args:
+        install_entries()
+        return 0
+    if "--quit" in args:
+        send("quit")
+        return 0
+    want_settings = "--settings" in args or not args      # a second plain launch opens Settings
+    if send("settings" if want_settings else "ping"):
+        return 0
+    if "--settings" in args:
+        return run_qt(args)
+    lock = take_instance_lock()
+    for _ in range(50):               # another tray is starting: wait for it to answer
+        if lock is not None:
+            break
+        time.sleep(0.1)
+        if send("settings" if want_settings else "ping", timeout=0.5):
+            return 0
+        lock = take_instance_lock()
+    if lock is None:
+        sys.exit("hotscribe-tray: another tray holds the lock but doesn't answer")
+    return run_qt(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
