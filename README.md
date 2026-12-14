@@ -58,7 +58,7 @@ runs `sudo` itself.
 
 | Distro | Command |
 |---|---|
-| Arch | `sudo pacman -S --needed pyside6` |
+| Arch | `sudo pacman -S --needed pyside6 qt6-svg` |
 | Fedora | `sudo dnf install python3-pyside6` |
 | Debian 13, Ubuntu 26.04 and newer | `sudo apt install python3-pyside6.qtwidgets python3-pyside6.qtsvg` |
 | Older Debian/Ubuntu (no PySide6 packages), others | `sudo apt install python3-venv`, then `python3 -m venv ~/.local/share/hotscribe/venv && ~/.local/share/hotscribe/venv/bin/pip install PySide6-Essentials` |
@@ -117,7 +117,7 @@ hotscribe-install       # as your user: builds whisper.cpp, downloads the model,
 ```
 
 The package puts the files in `/usr/share/hotscribe` and adds a "hotscribe" app menu entry for the tray (install the
-optional `pyside6` to use it). Before removing it with `pacman -R hotscribe`, run
+optional `pyside6` and `qt6-svg` to use it). Before removing it with `pacman -R hotscribe`, run
 `hotscribe-install --uninstall`.
 
 ### Upgrading from g4-dictate 1.0
