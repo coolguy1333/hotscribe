@@ -252,6 +252,16 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg["PORT"], "8178")
         self.assertEqual(cfg["TYPE_CMD"][0], "ydotool")
 
+    def test_unusable_values_no_longer_crash_or_slip_through(self):
+        # An unclosed quote used to raise at import, so dictation never started
+        cfg = g4.load_config({"HOTSCRIBE_TYPE_CMD": "wtype 'oops", "HOTSCRIBE_PORT": "70000",
+                              "HOTSCRIBE_PAUSE": "inf"})
+        self.assertEqual(cfg["TYPE_CMD"][0], "ydotool")
+        self.assertEqual(cfg["PORT"], "8178")
+        self.assertEqual(cfg["PAUSE"], 1.0)
+        for port in ("0", "\u00b2"):            # isdigit() accepted these
+            self.assertEqual(g4.load_config({"HOTSCRIBE_PORT": port})["PORT"], "8178")
+
 
 SOURCES = [{"index": 1, "name": "alsa_input.usb-mic", "description": "Mic (mic)"},
            {"index": 2, "name": "alsa_input.pci-builtin", "description": "Built-in Audio Analog Stereo"}]
@@ -532,6 +542,16 @@ class WrapperTests(unittest.TestCase):
         r, _ = self.server_args({"HOTSCRIBE_PORT": "80; rm -rf /"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("HOTSCRIBE_PORT", r.stderr)
+
+    def test_server_rejects_values_whisper_cant_use(self):
+        for env, name in (({"HOTSCRIBE_PORT": "70000"}, "HOTSCRIBE_PORT"), ({"HOTSCRIBE_PORT": "0"}, "HOTSCRIBE_PORT"),
+                          ({"HOTSCRIBE_THREADS": "0"}, "HOTSCRIBE_THREADS"),
+                          ({"HOTSCRIBE_MODEL": "../../x"}, "HOTSCRIBE_MODEL")):
+            r, _ = self.server_args(env)
+            self.assertEqual(r.returncode, 1, env)
+            self.assertIn(name, r.stderr)
+        r, _ = self.server_args({"HOTSCRIBE_PORT": "08080", "HOTSCRIBE_THREADS": "08"})   # not octal
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 TCP_HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"

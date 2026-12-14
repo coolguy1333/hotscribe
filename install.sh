@@ -9,7 +9,11 @@
 #   ./install.sh --vulkan        Vulkan build (the default for a first install)
 #   ./install.sh --gkeybind      also build gkeybind with the key-release patch (Logitech G-keys)
 #   ./install.sh --print-gkeybind  print the gkeybind.yml lines for this user
-#   ./install.sh --uninstall     remove the links and units this script made
+#   ./install.sh --no-tray       don't set up the tray icon (and remove it if an earlier run did)
+#   ./install.sh --download-model  only download and check HOTSCRIBE_MODEL (no build, no links)
+#   ./install.sh --write-config  only write config.env if it doesn't exist yet
+#   ./install.sh --list-models   print the model names --download-model knows
+#   ./install.sh --uninstall     remove the links, units and menu entries this script made
 #
 # Paths: config in ~/.config/hotscribe/config.env, whisper.cpp in
 # ~/.local/share/hotscribe/whisper.cpp (override with WHISPER_DIR=...), models in
@@ -31,24 +35,29 @@ GKEYBIND_REF=f68105060c21bbd478f2185688022e584ecd4545
 # Models come from this commit of huggingface.co/ggerganov/whisper.cpp, checked against model_sha256
 MODEL_REV=5359861c739e955e79d9a303bcbc70fb988958b1
 
-usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
 say()  { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-backend='' gkeybind=0 mode=install
+backend='' gkeybind=0 tray=1 mode=install model_arg=''
 for arg in "$@"; do
   case $arg in
     --cpu|--cuda|--vulkan) [[ -z $backend ]] || die "pick one of --cpu, --cuda, --vulkan"; backend=${arg#--} ;;
     --gkeybind) gkeybind=1 ;;
+    --no-tray) tray=0 ;;
     --print-gkeybind) mode=print-gkeybind ;;
     --uninstall) mode=uninstall ;;
+    --write-config) mode=write-config ;;
+    --list-models) mode=list-models ;;
+    --download-model) mode=download-model ;;
+    --download-model=*) mode=download-model model_arg=${arg#*=} ;;   # used by the Settings window
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
 done
 USER=${USER:-$(id -un)}
-[[ $EUID -ne 0 ]] || die "run this as your normal user, not root; it sets up systemd user units"
+[[ $EUID -ne 0 || $mode == list-models ]] || die "run this as your normal user, not root; it sets up systemd user units"
 
 # --- config.env helpers ----------------------------------------------------------
 
@@ -87,8 +96,8 @@ write_config() {
   mkdir -p "$CONFIG_DIR"
   cat > "$CONFIG" <<EOF
 # hotscribe settings, read by hotscribe.service and hotscribe-server.service.
-# Changes apply from the next dictation; nothing to restart. Re-run install.sh
-# after changing HOTSCRIBE_MODEL so the model gets downloaded.
+# Changes apply from the next dictation; nothing to restart. After changing
+# HOTSCRIBE_MODEL, run install.sh --download-model (or Download in hotscribe settings).
 # Format: KEY=value, one per line. Put "double quotes" around values with spaces.
 # No comments at the end of a line. An empty value means the default.
 $note
@@ -288,14 +297,20 @@ model_sha256() {
   esac
 }
 
+# The names model_sha256 knows, one per line (for the Settings window)
+list_models() { sed -n 's/^    \([a-z0-9._-]*\))  *echo [0-9a-f]\{64\} ;;$/\1/p' "$REPO/install.sh"; }
+
+# Downloads HOTSCRIBE_MODEL (or the model named as $1) into MODEL_DIR and checks its SHA256
 download_model() {
-  local file model
-  file=$(cfg_get HOTSCRIBE_MODEL_FILE)
-  if [[ -n $file ]]; then
-    [[ -f $file ]] || warn "HOTSCRIBE_MODEL_FILE=$file does not exist"
-    return 0
+  local file model=${1:-}
+  if [[ -z $model ]]; then
+    file=$(cfg_get HOTSCRIBE_MODEL_FILE)
+    if [[ -n $file ]]; then
+      [[ -f $file ]] || warn "HOTSCRIBE_MODEL_FILE=$file does not exist"
+      return 0
+    fi
+    model=$(cfg_get HOTSCRIBE_MODEL)
   fi
-  model=$(cfg_get HOTSCRIBE_MODEL)
   model=${model:-large-v3-turbo-q5_0}
   [[ $model =~ ^[A-Za-z0-9._-]+$ && $model != *..* ]] || die "HOTSCRIBE_MODEL=$model is not a valid model name"
   file=$MODEL_DIR/ggml-$model.bin
@@ -305,7 +320,7 @@ download_model() {
     mkdir -p "$MODEL_DIR"
     say "downloading ggml-$model.bin"
     # To a temporary name first, so an interrupted or tampered download is never mistaken for the model
-    curl -fL --retry 3 -o "$file.part" "https://huggingface.co/ggerganov/whisper.cpp/resolve/$MODEL_REV/ggml-$model.bin" \
+    curl -fL --retry 3 --progress-bar -o "$file.part" "https://huggingface.co/ggerganov/whisper.cpp/resolve/$MODEL_REV/ggml-$model.bin" \
       || { rm -f "$file.part"; die "download of ggml-$model.bin failed"; }
     if ! printf '%s  %s\n' "$sum" "$file.part" | sha256sum -c --quiet - >/dev/null 2>&1; then
       rm -f "$file.part"
@@ -340,7 +355,7 @@ link_files() {
   local f
   mkdir -p "$BIN_DIR" "$UNIT_DIR"
   for f in "$REPO"/bin/*; do
-    [[ -f $f && -x $f ]] || continue
+    [[ -f $f && -x $f && $f != */hotscribe-tray ]] || continue   # setup_tray links the tray
     ln -sfn "$f" "$BIN_DIR/$(basename "$f")"
   done
   for f in "$REPO"/systemd/*.service; do ln -sfn "$f" "$UNIT_DIR/$(basename "$f")"; done
@@ -371,6 +386,58 @@ check_typing() {
     warn "  echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\"' | sudo tee /etc/udev/rules.d/60-hotscribe-uinput.rules"
     warn "  sudo udevadm control --reload && sudo udevadm trigger --name-match=uinput"
   fi
+}
+
+# --- tray icon and settings window (optional, needs PySide6) -------------------------
+
+TRAY_ENTRIES=("$HOME/.local/share/applications/hotscribe.desktop" "$HOME/.config/autostart/hotscribe-tray.desktop")
+
+# A Python that has PySide6: the system one, else the venv README.md suggests for older distros
+tray_python() {
+  local py
+  for py in python3 "$APP_DATA/venv/bin/python"; do
+    if "$py" -c 'import PySide6.QtWidgets' >/dev/null 2>&1; then echo "$py"; return 0; fi
+  done
+  return 1
+}
+
+pyside_hint() {
+  local venv="python3 -m venv $APP_DATA/venv && $APP_DATA/venv/bin/pip install PySide6-Essentials"
+  case $(distro) in
+    arch)   say "Install with:  sudo pacman -S --needed pyside6 qt6-svg" ;;
+    fedora) say "Install with:  sudo dnf install python3-pyside6" ;;
+    debian) say "Install with:  sudo apt install python3-pyside6.qtwidgets python3-pyside6.qtsvg"
+            say "  (Debian 13, Ubuntu 26.04 and newer; on older releases: sudo apt install python3-venv, then"
+            say "  $venv)" ;;
+    *)      say "Install with:  $venv" ;;
+  esac
+}
+
+# Quits a running tray and removes the menu and autostart entries it or setup_tray made
+remove_tray() {
+  local f link=$BIN_DIR/hotscribe-tray
+  python3 "$REPO/bin/hotscribe-tray" --quit 2>/dev/null || true
+  for f in "${TRAY_ENTRIES[@]}"; do
+    if [[ -f $f ]] && grep -qx 'X-Hotscribe-Managed=true' "$f"; then rm -f "$f"; say "removed $f"; fi
+  done
+  if [[ -L $link && $(readlink "$link") == "$REPO/bin/hotscribe-tray" ]]; then rm -f "$link"; say "removed $link"; fi
+}
+
+setup_tray() {
+  local py
+  if ((!tray)); then
+    remove_tray
+    return 0
+  fi
+  if ! py=$(tray_python); then
+    say ""
+    say "Optional: install PySide6 for the tray icon and settings window, then re-run install.sh"
+    say "(or pass --no-tray to stop this hint)."
+    pyside_hint
+    return 0
+  fi
+  ln -sfn "$REPO/bin/hotscribe-tray" "$BIN_DIR/hotscribe-tray"
+  "$py" "$REPO/bin/hotscribe-tray" --install-entries
 }
 
 # --- gkeybind ----------------------------------------------------------------------
@@ -421,6 +488,7 @@ uninstall() {
     if [[ -L $link && $(readlink "$link") == "$f" ]]; then rm -f "$link"; say "removed $link"; fi
   done
   remove_legacy_links
+  remove_tray
   if [[ -L $SERVER_LINK ]]; then rm -f "$SERVER_LINK"; say "removed $SERVER_LINK"; fi
   systemctl --user daemon-reload
   say ""
@@ -438,6 +506,9 @@ uninstall() {
 case $mode in
   print-gkeybind) print_gkeybind; exit 0 ;;
   uninstall) uninstall; exit 0 ;;
+  list-models) list_models; exit 0 ;;
+  write-config) write_config; exit 0 ;;
+  download-model) check_deps curl; download_model "$model_arg"; exit 0 ;;
 esac
 
 check_deps curl python3 pw-record pactl
@@ -447,6 +518,7 @@ download_model
 remove_legacy_links
 link_files
 check_typing
+setup_tray
 if ((gkeybind)); then build_gkeybind; fi
 
 say ""
