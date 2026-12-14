@@ -404,7 +404,7 @@ tray_python() {
 pyside_hint() {
   local venv="python3 -m venv $APP_DATA/venv && $APP_DATA/venv/bin/pip install PySide6-Essentials"
   case $(distro) in
-    arch)   say "Install with:  sudo pacman -S --needed pyside6" ;;
+    arch)   say "Install with:  sudo pacman -S --needed pyside6 qt6-svg" ;;
     fedora) say "Install with:  sudo dnf install python3-pyside6" ;;
     debian) say "Install with:  sudo apt install python3-pyside6.qtwidgets python3-pyside6.qtsvg"
             say "  (Debian 13, Ubuntu 26.04 and newer; on older releases: sudo apt install python3-venv, then"

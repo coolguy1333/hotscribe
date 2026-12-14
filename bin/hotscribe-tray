@@ -121,7 +121,7 @@ def pyside_hint():
             f"{os.path.dirname(VENV_PYTHON)}/pip install PySide6-Essentials")
     words = ids.split()
     if {"arch", "manjaro", "endeavouros", "cachyos"} & set(words):
-        return "sudo pacman -S --needed pyside6"
+        return "sudo pacman -S --needed pyside6 qt6-svg"
     if {"fedora", "rhel", "nobara"} & set(words):
         return "sudo dnf install python3-pyside6"
     if {"debian", "ubuntu"} & set(words):
@@ -212,7 +212,20 @@ def qt_ui():
             return icon
         theme = {"dictating": "media-record", "finishing": "media-playback-pause",
                  "error": "dialog-error"}.get(state, "audio-input-microphone")
-        return QtGui.QIcon.fromTheme(theme, QtGui.QIcon.fromTheme("audio-input-microphone"))
+        icon = QtGui.QIcon.fromTheme(theme, QtGui.QIcon.fromTheme("audio-input-microphone"))
+        if not icon.isNull():
+            return icon
+        # No SVG support and no icon theme: a dot in the state's colour still tells the states apart
+        pix = QtGui.QPixmap(64, 64)
+        pix.fill(Qt.transparent)
+        painter = QtGui.QPainter(pix)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setPen(QtGui.QPen(QtGui.QColor("#ffffff"), 3))
+        painter.setBrush(QtGui.QColor({"dictating": "#d32f2f", "finishing": "#e65100",
+                                       "error": "#fbc02d"}.get(state, "#455a64")))
+        painter.drawEllipse(4, 4, 56, 56)
+        painter.end()
+        return QtGui.QIcon(pix)
 
     class Settings(QtWidgets.QWidget):
         saved = QtCore.Signal(str)
@@ -594,7 +607,7 @@ def qt_ui():
             self.icons = {s: load_icon(s) for s in self.LABELS}
             self.tray = None
             if show_tray:
-                self.tray = QtWidgets.QSystemTrayIcon(self.icons[hc.IDLE])
+                self.tray = QtWidgets.QSystemTrayIcon(self.icons[hc.IDLE], self)
                 menu = QtWidgets.QMenu()
                 self.toggle_action = menu.addAction("Start dictation", self.toggle)
                 menu.addAction("Settings…", self.open_settings)
@@ -613,10 +626,21 @@ def qt_ui():
             self.poll()
 
         def shutdown(self):
+            """Stop polling and drop the icon, menu and window while QApplication still exists: Python
+            otherwise destroys them in any order at exit, which can crash in Qt."""
             self.timer.stop()
             if self.proc is not None:
                 self.proc.kill()
                 self.proc.waitForFinished(1000)
+            if self.window is not None:
+                self.window.close()
+            if self.tray is not None:
+                self.tray.hide()
+                self.tray.setContextMenu(None)
+                self.menu.deleteLater()
+                self.tray.deleteLater()
+                self.tray = None
+            QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
 
         def poll(self):
             if self.proc is not None:
@@ -705,7 +729,10 @@ def run_qt(args):
     if "--settings" in args:              # no tray running (main() checked): just the window
         tray = Tray(app, show_tray=False)
         tray.open_settings()
-        return app.exec()
+        code = app.exec()
+        tray.shutdown()
+        app.shutdown()
+        return code
 
     # A tray host (waybar, the GNOME extension) can come up after us at login; give it a moment
     deadline = time.monotonic() + (20 if "--autostart" in args else 0)
@@ -748,10 +775,12 @@ def run_qt(args):
         box.show()
         tray.open_settings()
     code = app.exec()
+    tray.shutdown()
     try:
         os.unlink(SOCKET)
     except OSError:
         pass
+    app.shutdown()              # tear Qt down now, not during interpreter exit
     return code
 
 

@@ -19,7 +19,8 @@ optdepends=('ydotool: typing (the default typing tool)'
             'vulkan-headers: Vulkan build of whisper.cpp (the default)'
             'vulkan-icd-loader: Vulkan build of whisper.cpp (the default)'
             'cuda: CUDA build of whisper.cpp (hotscribe-install --cuda)'
-            'pyside6: tray icon and settings window')
+            'pyside6: tray icon and settings window'
+            'qt6-svg: tray icons (with pyside6)')
 source=("hotscribe-v$pkgver-linux.tar.gz::$url/releases/download/v$pkgver/hotscribe-v$pkgver-linux.tar.gz")
 sha256sums=('SKIP')
 

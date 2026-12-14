@@ -346,6 +346,9 @@ class QtSmokeTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        # Tear Qt down here rather than during interpreter exit, where it can segfault
+        cls.ui.QtCore.QCoreApplication.sendPostedEvents(None, cls.ui.QtCore.QEvent.DeferredDelete)
+        cls.app.shutdown()
         for k, v in cls.env_backup.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -353,6 +356,15 @@ class QtSmokeTests(unittest.TestCase):
                 os.environ[k] = v
         sys.modules.pop("hotscribe_common", None)
         shutil.rmtree(cls.home, ignore_errors=True)
+
+    def keep(self, widget):
+        """Delete widget after the test, while QApplication is alive (not at interpreter exit, which can crash)."""
+        def drop():
+            widget.close()
+            widget.deleteLater()
+            self.ui.QtCore.QCoreApplication.sendPostedEvents(None, self.ui.QtCore.QEvent.DeferredDelete)
+        self.addCleanup(drop)
+        return widget
 
     def setUp(self):
         os.makedirs(os.path.dirname(self.hc.CONFIG_PATH), exist_ok=True)
@@ -362,7 +374,7 @@ class QtSmokeTests(unittest.TestCase):
         open(os.path.join(self.hc.MODEL_DIR, f"ggml-{self.hc.DEFAULT_MODEL}.bin"), "w").close()
 
     def test_settings_window_edits_only_what_changed(self):
-        w = self.ui.Settings()
+        w = self.keep(self.ui.Settings())
         w.show()
         self.app.processEvents()
         self.assertGreater(w.model.count(), 30)
@@ -385,14 +397,14 @@ class QtSmokeTests(unittest.TestCase):
                          "HOTSCRIBE_LANGUAGE=de\n")
 
     def test_legacy_key_blocks_default(self):
-        w = self.ui.Settings()
+        w = self.keep(self.ui.Settings())
         w.type_tool.setCurrentIndex(0)          # ydotool = empty, but G4_TYPE_CMD would still win
         values, bad = w.check()
         self.assertIn("TYPE_CMD", bad)
         self.assertIn("G4_TYPE_CMD", w.errors["TYPE_CMD"].text())
 
     def test_restore_defaults_and_autostart(self):
-        w = self.ui.Settings()
+        w = self.keep(self.ui.Settings())
         w.restore_defaults()
         w.type_cmd.setText("")
         w.type_tool.setCurrentIndex(1)          # wtype: G4_TYPE_CMD stays overridden, not blocking
@@ -404,7 +416,7 @@ class QtSmokeTests(unittest.TestCase):
         self.assertEqual(env["HOTSCRIBE_MIC_DESC"], "")
         self.assertEqual(env["MY_OWN_THING"], "keep me")
         self.assertTrue(self.hc.autostart_enabled())
-        w = self.ui.Settings()
+        w = self.keep(self.ui.Settings())
         self.assertTrue(w.autostart.isChecked())
         w.autostart.setChecked(False)
         w.save()

@@ -129,16 +129,17 @@ jobs:
           bsdtar -tvf "$pkg" usr/bin/hotscribe | grep -q -- '-> /usr/share/hotscribe/bin/hotscribe'
           bsdtar -tvf "$pkg" usr/bin/hotscribe-tray | grep -q -- '-> /usr/share/hotscribe/bin/hotscribe-tray'
           grep -q "'pyside6: tray icon and settings window'" PKGBUILD
+          grep -q "'qt6-svg: tray icons (with pyside6)'" PKGBUILD
           if bsdtar -tvf "$pkg" | grep -v '^[^ ]* *[0-9]* root *root'; then echo "files not owned by root"; exit 1; fi
           pacman -U --noconfirm "$pkg"
           su builder -c 'hotscribe-install --help' >/dev/null
           su builder -c 'hotscribe-install --print-gkeybind' | grep -q 'runuser -u builder'
           su builder -c 'hotscribe-tray --help' >/dev/null
           desktop-file-validate /usr/share/applications/hotscribe.desktop
-      # The optdepend works: the tray and Settings window build with Arch's own pyside6 package
+      # The optdepends work: the tray and Settings window build with Arch's own pyside6 and qt6-svg
       - name: Tray with Arch's pyside6
         run: |
-          pacman -S --noconfirm --needed pyside6
+          pacman -S --noconfirm --needed pyside6 qt6-svg
           chmod -R a+rX "$GITHUB_WORKSPACE"
           su builder -c "cd '$GITHUB_WORKSPACE' && HOTSCRIBE_REQUIRE_PYSIDE6=1 python -m unittest discover -s tests -p test_tray.py -v"
       # The container runs as root; give the checkout back to the runner's user so the next job on a
