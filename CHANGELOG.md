@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.5.1](https://github.com/coolguy1333/hotscribe/compare/v1.5.0...v1.5.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* replace personal email with routing address ([6488891](https://github.com/coolguy1333/hotscribe/commit/6488891654e297ee2198fc6b4cf776c880cf135d))
+* replace personal email with routing address ([a1024a5](https://github.com/coolguy1333/hotscribe/commit/a1024a5a7c622fe090a3d98c7da5379c4701c5ed))
+
 ## [1.5.0](https://github.com/coolguy1333/hotscribe/compare/v1.4.1...v1.5.0) (2026-12-14)
 
 
