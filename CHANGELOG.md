@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.5.0](https://github.com/coolguy1333/hotscribe/compare/v1.4.1...v1.5.0) (2026-12-14)
+
+
+### Features
+
+* add a tray icon and a settings window ([7a9713f](https://github.com/coolguy1333/hotscribe/commit/7a9713fdbe11c5d1ea049c67b166bf197ecb764b))
+
+
+### Bug Fixes
+
+* don't crash on an unparsable HOTSCRIBE_TYPE_CMD and reject unusable ports ([4d17015](https://github.com/coolguy1333/hotscribe/commit/4d170151517ce128861af9bb297d2bda1b954af8))
+* reject ports out of range, zero threads and bad model names in hotscribe-server ([c913339](https://github.com/coolguy1333/hotscribe/commit/c9133396bd500a3ced9ebe0c05ae3a9bc1cb67ea))
+* tear Qt down before exit and draw tray icons without qt6-svg ([40e622f](https://github.com/coolguy1333/hotscribe/commit/40e622fb3f80d9f70cca1669b953a15bddd95df0))
+
 ## [1.4.1](https://github.com/coolguy1333/hotscribe/compare/v1.4.0...v1.4.1) (2026-12-05)
 
 
