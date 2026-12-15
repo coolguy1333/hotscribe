@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.5.2](https://github.com/coolguy1333/hotscribe/compare/v1.5.1...v1.5.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* remove owner-specific setup details ([c259469](https://github.com/coolguy1333/hotscribe/commit/c2594692c16aee695c4c0a881f584402e487ff26))
+* remove owner-specific setup details ([9aa5682](https://github.com/coolguy1333/hotscribe/commit/9aa5682cf374e489859326b7fa41ba50c004912e))
+
 ## [1.5.1](https://github.com/coolguy1333/hotscribe/compare/v1.5.0...v1.5.1) (2026-12-14)
 
 
