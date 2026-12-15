@@ -1,0 +1,2 @@
+# Reviewed gitleaks findings: made-up test values and docs placeholders, not real secrets.
+54a7b8468587868881789ba108f9a41167b08d22:install.sh:generic-api-key:30
