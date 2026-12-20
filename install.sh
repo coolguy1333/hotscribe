@@ -219,7 +219,7 @@ whisper_dir() {
 # Ready-made whisper-server, built once per WHISPER_REF by .github/workflows/whisper-prebuilt.yml and
 # published as the release whisper-<WHISPER_REF>. Returns 1 (so the caller builds) when it can't be used.
 fetch_prebuilt_whisper() {
-  local backend=$1 asset url dest sums
+  local backend=$1 asset url dest
   [[ $backend == vulkan || $backend == cpu ]] || { warn "no prebuilt whisper-server for $backend"; return 1; }
   [[ $(uname -sm) == 'Linux x86_64' ]] || { warn "prebuilt whisper-server is x86_64 Linux only"; return 1; }
   asset=whisper-server-$WHISPER_REF-$backend-linux-x86_64
