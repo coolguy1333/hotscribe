@@ -7,6 +7,8 @@
 #   ./install.sh --cpu           CPU-only whisper.cpp build, for machines without a supported GPU
 #   ./install.sh --cuda          CUDA build (NVIDIA, needs nvcc)
 #   ./install.sh --vulkan        Vulkan build (the default for a first install)
+#   ./install.sh --prebuilt      download the ready-made whisper-server (Vulkan or CPU, x86_64 Linux) from the
+#                                whisper-<version> release instead of compiling it; falls back to building
 #   ./install.sh --gkeybind      also build gkeybind with the key-release patch (Logitech G-keys)
 #   ./install.sh --print-gkeybind  print the gkeybind.yml lines for this user
 #   ./install.sh --no-tray       don't set up the tray icon (and remove it if an earlier run did)
@@ -40,10 +42,11 @@ say()  { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-backend='' gkeybind=0 tray=1 mode=install model_arg=''
+backend='' gkeybind=0 tray=1 prebuilt=0 mode=install model_arg=''
 for arg in "$@"; do
   case $arg in
     --cpu|--cuda|--vulkan) [[ -z $backend ]] || die "pick one of --cpu, --cuda, --vulkan"; backend=${arg#--} ;;
+    --prebuilt) prebuilt=1 ;;
     --gkeybind) gkeybind=1 ;;
     --no-tray) tray=0 ;;
     --print-gkeybind) mode=print-gkeybind ;;
@@ -213,8 +216,41 @@ whisper_dir() {
   else echo "$APP_DATA/whisper.cpp"; fi
 }
 
+# Ready-made whisper-server, built once per WHISPER_REF by .github/workflows/whisper-prebuilt.yml and
+# published as the release whisper-<WHISPER_REF>. Returns 1 (so the caller builds) when it can't be used.
+fetch_prebuilt_whisper() {
+  local backend=$1 asset url dest sums
+  [[ $backend == vulkan || $backend == cpu ]] || { warn "no prebuilt whisper-server for $backend"; return 1; }
+  [[ $(uname -sm) == 'Linux x86_64' ]] || { warn "prebuilt whisper-server is x86_64 Linux only"; return 1; }
+  asset=whisper-server-$WHISPER_REF-$backend-linux-x86_64
+  url=https://github.com/coolguy1333/hotscribe/releases/download/whisper-$WHISPER_REF
+  dest=$APP_DATA/prebuilt/$WHISPER_REF-$backend
+  if [[ ! -x $dest/whisper-server ]]; then
+    local tmp; tmp=$(mktemp -d)
+    say "downloading $asset"
+    if ! curl -fL --retry 3 --progress-bar -o "$tmp/$asset" "$url/$asset" \
+       || ! curl -fsSL --retry 3 -o "$tmp/SHA256SUMS" "$url/SHA256SUMS" \
+       || ! (cd "$tmp" && grep -F " $asset" SHA256SUMS | sha256sum -c --quiet -); then
+      rm -rf "$tmp"; warn "could not download a checked prebuilt whisper-server"; return 1
+    fi
+    chmod 755 "$tmp/$asset"
+    # a binary that can't start here (missing libvulkan, old glibc) must not replace a working setup
+    "$tmp/$asset" --help >/dev/null 2>&1 || { rm -rf "$tmp"; warn "the prebuilt whisper-server doesn't run on this system"; return 1; }
+    mkdir -p "$dest"
+    mv "$tmp/$asset" "$dest/whisper-server"
+    rm -rf "$tmp"
+  fi
+  mkdir -p "$APP_DATA"
+  ln -sfn "$dest/whisper-server" "$SERVER_LINK"
+  say "whisper-server ($backend, prebuilt $WHISPER_REF): $dest/whisper-server"
+}
+
 build_whisper() {
   local backend=$1 dir build flags=() server
+  if [[ $prebuilt == 1 ]]; then
+    fetch_prebuilt_whisper "$backend" && return 0
+    say "building whisper.cpp from source instead"
+  fi
   dir=$(whisper_dir)
   case $backend in
     vulkan) build=build ;;          # the 1.0 location, so an existing Vulkan build is reused
