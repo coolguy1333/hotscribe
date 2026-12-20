@@ -1,0 +1,103 @@
+# Builds whisper-server once per whisper.cpp version (WHISPER_REF in install.sh) and publishes it as the
+# release whisper-<ref>, so `install.sh --prebuilt` downloads it instead of compiling. If that release
+# already exists the job does nothing, so a normal release never rebuilds Whisper. Run it by hand
+# (workflow_dispatch) to force a rebuild after changing the build flags. Pull requests build and check the
+# files but don't publish. Fork PRs are skipped (this job needs the homelab runner's in-container).
+name: whisper-prebuilt
+
+on:
+  pull_request:
+    paths: [install.sh, .github/workflows/whisper-prebuilt.yml]
+  push:
+    branches: [main]
+    paths: [install.sh, .github/workflows/whisper-prebuilt.yml]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the release exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  whisper:
+    if: ${{ !github.event.pull_request.head.repo.fork }}
+    runs-on: [self-hosted, homelab]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Is it already published?
+        id: need
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          ref=$(sed -n 's/^WHISPER_REF=\${WHISPER_REF:-\(.*\)}$/\1/p' install.sh)
+          spirv=$(sed -n 's/^SPIRV_REF=//p' install.sh)
+          [[ -n $ref && -n $spirv ]] || { echo "can't read WHISPER_REF/SPIRV_REF from install.sh"; exit 1; }
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "spirv=$spirv" >> "$GITHUB_OUTPUT"
+          if [[ $FORCE != true && $GITHUB_EVENT_NAME != pull_request ]] && gh release view "whisper-$ref" >/dev/null 2>&1; then
+            echo "whisper-$ref is already published; nothing to build"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+      # Ubuntu 24.04 (glibc 2.39; 22.04 has no glslc); ggml is linked statically so only libvulkan.so.1
+      # (from the user's GPU driver) is needed at run time. Two files: Vulkan and CPU.
+      - name: Build whisper-server
+        if: steps.need.outputs.build == 'true'
+        env:
+          REF: ${{ steps.need.outputs.ref }}
+          SPIRV: ${{ steps.need.outputs.spirv }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          in-container ubuntu:24.04 '
+            set -euo pipefail
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y --no-install-recommends git cmake g++ make ca-certificates curl \
+              libvulkan-dev glslc ninja-build
+            git clone --depth 1 --branch "'"$SPIRV"'" https://github.com/KhronosGroup/SPIRV-Headers.git /tmp/spirv
+            cmake -S /tmp/spirv -B /tmp/spirv/build -DCMAKE_INSTALL_PREFIX=/tmp/spirv-inst -DSPIRV_HEADERS_ENABLE_TESTS=OFF
+            cmake --install /tmp/spirv/build
+            git clone --depth 1 --branch "'"$REF"'" https://github.com/ggml-org/whisper.cpp.git /tmp/whisper
+            for b in vulkan cpu; do
+              flags=()
+              [[ $b == vulkan ]] && flags=(-DGGML_VULKAN=1 -DCMAKE_PREFIX_PATH=/tmp/spirv-inst -DCMAKE_CXX_FLAGS=-I/tmp/spirv-inst/include)
+              cmake -S /tmp/whisper -B /tmp/whisper/build-$b -G Ninja -DGGML_CCACHE=OFF -DCMAKE_BUILD_TYPE=Release \
+                -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON "${flags[@]}"
+              cmake --build /tmp/whisper/build-$b --target whisper-server
+              cp /tmp/whisper/build-$b/bin/whisper-server "/src/out-'"$REF"'-$b"
+              strip "/src/out-'"$REF"'-$b"
+            done
+          '
+          mkdir -p dist
+          for b in vulkan cpu; do mv "out-$REF-$b" "dist/whisper-server-$REF-$b-linux-x86_64"; done
+          (cd dist && sha256sum whisper-server-* > SHA256SUMS && cat SHA256SUMS)
+      - name: Check the binaries start
+        if: steps.need.outputs.build == 'true'
+        env:
+          REF: ${{ steps.need.outputs.ref }}
+        run: |
+          # the CPU build must run on a plain runner; the Vulkan one needs libvulkan.so.1, so only link-check it
+          chmod +x dist/whisper-server-*
+          "dist/whisper-server-$REF-cpu-linux-x86_64" --help >/dev/null
+          ldd "dist/whisper-server-$REF-vulkan-linux-x86_64" | tee /dev/stderr | grep -v 'not found.*libvulkan' | { ! grep 'not found'; }
+          objdump -T dist/whisper-server-* | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+      - name: Publish
+        if: steps.need.outputs.build == 'true' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ steps.need.outputs.ref }}
+        run: |
+          # not --latest: this is a build input, not a hotscribe release
+          if gh release view "whisper-$REF" >/dev/null 2>&1; then
+            gh release upload "whisper-$REF" dist/whisper-server-* dist/SHA256SUMS --clobber
+          else
+            gh release create "whisper-$REF" dist/whisper-server-* dist/SHA256SUMS --target "$GITHUB_SHA" \
+              --latest=false --prerelease --title "whisper-server $REF (prebuilt)" \
+              --notes "whisper.cpp $REF whisper-server for install.sh --prebuilt. Built once by the whisper-prebuilt workflow; not a hotscribe release."
+          fi

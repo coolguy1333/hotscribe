@@ -77,7 +77,11 @@ cd hotscribe
 ./install.sh            # Vulkan (default)
 ./install.sh --cpu      # or: CPU only
 ./install.sh --cuda     # or: NVIDIA CUDA
+./install.sh --prebuilt # Vulkan or CPU (with --cpu): download a ready-made whisper-server instead of compiling (x86_64)
 ```
+
+`--prebuilt` takes the checked `whisper-server` from the `whisper-<version>` release (built once per whisper.cpp
+version by CI) and compiles from source if it can't be downloaded or doesn't run on your system.
 
 `install.sh` is safe to re-run. It:
 
