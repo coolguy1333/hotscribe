@@ -45,7 +45,7 @@ jobs:
           else
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
-      # Ubuntu 22.04 keeps the glibc requirement low; ggml is linked statically so only libvulkan.so.1
+      # Ubuntu 24.04 (glibc 2.39; 22.04 has no glslc); ggml is linked statically so only libvulkan.so.1
       # (from the user's GPU driver) is needed at run time. Two files: Vulkan and CPU.
       - name: Build whisper-server
         if: steps.need.outputs.build == 'true'
@@ -54,7 +54,7 @@ jobs:
           SPIRV: ${{ steps.need.outputs.spirv }}
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          in-container ubuntu:22.04 '
+          in-container ubuntu:24.04 '
             set -euo pipefail
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
