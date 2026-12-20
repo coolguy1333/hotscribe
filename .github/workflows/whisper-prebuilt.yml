@@ -66,7 +66,7 @@ jobs:
             git clone --depth 1 --branch "'"$REF"'" https://github.com/ggml-org/whisper.cpp.git /tmp/whisper
             for b in vulkan cpu; do
               flags=()
-              [[ $b == vulkan ]] && flags=(-DGGML_VULKAN=1 -DCMAKE_PREFIX_PATH=/tmp/spirv-inst)
+              [[ $b == vulkan ]] && flags=(-DGGML_VULKAN=1 -DCMAKE_PREFIX_PATH=/tmp/spirv-inst -DCMAKE_CXX_FLAGS=-I/tmp/spirv-inst/include)
               cmake -S /tmp/whisper -B /tmp/whisper/build-$b -G Ninja -DGGML_CCACHE=OFF -DCMAKE_BUILD_TYPE=Release \
                 -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON "${flags[@]}"
               cmake --build /tmp/whisper/build-$b --target whisper-server
