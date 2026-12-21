@@ -13,8 +13,9 @@ model is only loaded while you dictate.
 - **Nothing runs when idle:** `hotscribe-server` has `StopWhenUnneeded=yes` and only `hotscribe.service` pulls it up, so
   it exits when dictation ends, including after a crash. Each dictation is capped at 5 minutes in case a key release is
   missed.
-- **Mutes you elsewhere:** while you dictate, every other app recording from the mic (Discord and so on) is muted at
-  stream level, and unmuted afterwards. The unmute also runs as `ExecStopPost`, so you can't get stuck muted.
+- **Mutes you elsewhere:** while you dictate, every other app recording a microphone (Discord, games and so on, also
+  when they record from a mixer's virtual mic) is muted at stream level, and unmuted afterwards. Apps that only record
+  desktop audio (a speaker/sink monitor) are left alone. The unmute also runs as `ExecStopPost`, so you can't get stuck muted.
 - **Any hotkey:** push-to-talk (start on press, stop on release) or toggle (press to start, press again to stop).
 - **Optional tray icon and Settings window:** see at a glance whether you're dictating, click to start or stop, and
   change the settings without editing `config.env` ([Tray icon and Settings window](#tray-icon-and-settings-window)).
@@ -289,7 +290,8 @@ the median/p90/peak loudness and how many 30 ms frames passed the speech thresho
   between the mic and hotscribe can do this, so point `HOTSCRIBE_MIC_DESC` at the hardware mic itself (see
   `pactl list sources short`). With a fixed `HOTSCRIBE_SPEECH_RMS`, a quiet mic can stay under it; leave it empty (auto) instead.
 - When you dictate from the hardware mic, mixer/effects streams that read it (`media.role=DSP`, Audio Mixer's `amx_*`)
-  are not muted, so a mixer chain or recording bus keeps working. Chat apps are still muted.
+  are not muted, so a mixer chain or recording bus keeps working. Apps recording from the mixer (chat apps, games)
+  are still muted.
 
 **A key keeps repeating** after you let go: run `~/.local/bin/hotscribe-stream --cleanup` (or press and release that
 key). Make sure `hotscribe.service` has `KillMode=mixed` (re-run `install.sh` and `systemctl --user daemon-reload`).

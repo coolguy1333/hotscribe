@@ -315,7 +315,8 @@ class MuteTests(unittest.TestCase):
     def run_mute(self, outputs):
         def fake_json(*args):
             if args == ("list", "sources"):
-                return [{"index": 10, "name": self.SRC}, {"index": 20, "name": "alsa_input.raw"}]
+                return [{"index": 10, "name": self.SRC}, {"index": 20, "name": "alsa_input.raw"},
+                        {"index": 30, "name": "alsa_output.speakers.monitor", "monitor_of_sink": "5"}]
             return outputs
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(g4, "MUTED_FILE", os.path.join(d, "muted.json")), \
@@ -368,14 +369,20 @@ class MuteTests(unittest.TestCase):
         self.assertEqual(calls, [self.SRC] * 3)
 
     def test_mutes_apps_on_the_mic_but_not_ours_or_others(self):
+        # 3 records desktop audio (a sink monitor), not a mic: left alone
         muted = self.run_mute([self.out(1, 10, "vesktop"), self.out(2, 10, g4.OWN_NODE),
-                               self.out(3, 20, "obs"), self.out(4, 10, "already", mute=True)])
+                               self.out(3, 30, "obs"), self.out(4, 10, "already", mute=True)])
+        self.assertEqual(muted, [1])
+
+    def test_mutes_a_game_on_another_mic(self):
+        # A game recording the raw mic (or any mic) would hear you too, not just chat apps
+        muted = self.run_mute([self.out(1, 20, "Meltdown Crew"), self.out(2, 30, "obs")])
         self.assertEqual(muted, [1])
 
     def test_mutes_app_that_targets_the_mic_but_fell_back_elsewhere(self):
         # Discord after the mixer restarted: wants amx_mic_*, actually on the raw mic
         muted = self.run_mute([self.out(1, 20, "vesktop", target=self.SRC),
-                               self.out(2, 20, "other", target="alsa_input.raw")])
+                               self.out(2, 30, "other", target="alsa_output.speakers.monitor")])
         self.assertEqual(muted, [1])
 
     def test_target_by_serial_counts(self):
@@ -673,8 +680,32 @@ class ListensToTests(unittest.TestCase):
         lt = g4.listens_to
         self.assertTrue(lt(self.out(5, **{"application.name": "Firefox"}), self.MIC, 5))
         self.assertTrue(lt(self.out(9, **{"target.object": self.MIC}), self.MIC, 5))   # fell back elsewhere
-        self.assertFalse(lt(self.out(9, **{"application.name": "Firefox"}), self.MIC, 5))
         self.assertTrue(lt(self.out(9, **{"application.name": "vesktop"}), self.MIC, 5))   # chat: always
+
+    def test_every_app_on_any_mic(self):
+        # A game recording the mixer's "Mic" output (source 9, fed by the mic) hears you too
+        lt = g4.listens_to
+        game = self.out(9, **{"application.name": "Meltdown Crew", "application.process.binary": "wine64-preloader"})
+        self.assertTrue(lt(game, self.MIC, 5, {20}))
+        self.assertTrue(lt(self.out(9, **{"application.name": "Firefox"}), self.MIC, 5, {20}))
+
+    def test_desktop_audio_and_plumbing_left_alone(self):
+        lt = g4.listens_to
+        self.assertFalse(lt(self.out(20, **{"application.name": "OBS"}), self.MIC, 5, {20}))   # sink monitor
+        self.assertFalse(lt(self.out(9, **{"node.name": "input.loopback-1-15", "node.virtual": "true"}),
+                            self.MIC, 5, {20}))
+        self.assertFalse(lt(self.out(9, **{"node.name": "input.amx_mic_049a90", "node.virtual": "true"}),
+                            self.MIC, 5, {20}))
+        self.assertFalse(lt(self.out(9, **{"node.name": "something"}), self.MIC, 5, {20}))     # no app
+
+    def test_desktop_sources(self):
+        ds = g4.desktop_sources([
+            {"index": 1, "name": "alsa_input.usb-Mic", "monitor_of_sink": "n/a"},
+            {"index": 2, "name": "alsa_output.usb-Speakers.monitor", "monitor_of_sink": "3"},
+            {"index": 4, "name": "amx_micbus_049a90.monitor", "monitor_of_sink": "7"},   # carries the mic
+            {"index": 5, "name": "amx_mic_049a90"},
+        ])
+        self.assertEqual(ds, {2})
 
     def test_mixer_feeds_are_left_alone(self):
         lt = g4.listens_to

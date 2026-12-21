@@ -269,11 +269,25 @@ def write_muted(muted):
         json.dump([{"index": i, **(sid or {"node": None, "app": None})} for i, sid in sorted(muted.items())], f)
 
 
-def listens_to(o, src, src_idx):
-    """True if source-output o records from src, or asked for src but PipeWire put it elsewhere.
+def is_plumbing(p):
+    """Audio routing inside the audio system (mixer feeds, loopbacks, effects), not an app that could hear you.
 
-    The second case happens when the mic's node is recreated (e.g. the mixer app restarts):
-    apps like Discord fall back to another mic, keep target.object=src, and still hear you.
+    Mixer/effects feeds (e.g. Audio Mixer's amx_fxin_*) are left alone when dictating from the hardware
+    mic: muting them would silence the whole mixer chain (Record bus etc.), not just one app.
+    """
+    node = str(p.get("node.name", ""))
+    return (p.get("media.role") == "DSP" or str(p.get("node.virtual", "")).lower() == "true"
+            or node.startswith(("amx_", "input.amx_", "input.loopback", "output.loopback"))
+            or not (p.get("application.name") or p.get("application.process.binary")))
+
+
+def listens_to(o, src, src_idx, desktop_idxs=()):
+    """True if source-output o is an app that would hear you while you dictate.
+
+    That is any app recording a microphone: straight from src, from another mic, or from a virtual source
+    fed by the mic (a mixer's "Mic" output, which is where games and chat apps usually record from). Only
+    the mixer's own plumbing and apps recording desktop audio (desktop_idxs: sink monitors) are left alone.
+    A stream that asked for src but was put elsewhere (the mic's node was recreated) counts as well.
     """
     p = o["properties"]
     target = p.get("target.object")
@@ -283,19 +297,34 @@ def listens_to(o, src, src_idx):
                    ("application.name", "application.process.binary", "node.name")).lower()
     if any(n in app for n in CHAT_APPS):
         return True
-    # Mixer/effects feeds (e.g. Audio Mixer's amx_fxin_*) when dictating from the hardware mic:
-    # muting them would silence the whole mixer chain (Record bus etc.), not just one app.
     if p.get("media.role") == "DSP" or str(p.get("node.name", "")).startswith("amx_"):
         return False
-    return o["source"] == src_idx or (target is not None and target in (src, str(src_idx)))
+    if o["source"] == src_idx or (target is not None and target in (src, str(src_idx))):
+        return True
+    # Games and every other app: muted unless they only record desktop audio
+    return not is_plumbing(p) and o["source"] not in desktop_idxs
+
+
+def desktop_sources(sources):
+    """Indices of sources that carry desktop audio, not a mic: monitors of output sinks.
+    A monitor of a mixer's mic bus (name has "mic") still carries the mic, so it is not one of them."""
+    out = set()
+    for x in sources:
+        name = str(x.get("name", ""))
+        monitor = x.get("monitor_of_sink") not in (None, "", "n/a") or name.endswith(".monitor")
+        if monitor and "mic" not in name.lower():
+            out.add(x["index"])
+    return out
 
 
 def mute_others(src):
-    """Mute every app stream recording from src except ours; remember what we muted."""
+    """Mute every app stream that would hear you (see listens_to) except ours; remember what we muted."""
     muted = read_muted()
-    src_idx = next((x["index"] for x in pactl_json("list", "sources") if x["name"] == src), None)
+    sources = pactl_json("list", "sources")
+    src_idx = next((x["index"] for x in sources if x["name"] == src), None)
+    desktop = desktop_sources(sources)
     for o in pactl_json("list", "source-outputs"):
-        if (not listens_to(o, src, src_idx) or o["mute"]
+        if (not listens_to(o, src, src_idx, desktop) or o["mute"]
                 or o["properties"].get("node.name") == OWN_NODE):
             continue
         pactl("set-source-output-mute", str(o["index"]), "1")
