@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.6.0](https://github.com/coolguy1333/hotscribe/compare/v1.5.2...v1.6.0) (2026-12-21)
+
+
+### Features
+
+* build whisper-server once and offer it as a download ([ac066ec](https://github.com/coolguy1333/hotscribe/commit/ac066ec318552280e3523b2462d2fc7495239bcb))
+* build whisper-server once per version and offer it as a download ([3ff110f](https://github.com/coolguy1333/hotscribe/commit/3ff110f6e17983ffe20e39626751621c10508581))
+* mute every app recording a mic while dictating, games included ([a0997de](https://github.com/coolguy1333/hotscribe/commit/a0997dee5cbd41202536086ee519e20bdfe60058))
+* mute every app recording a mic while dictating, games included ([0bdcc32](https://github.com/coolguy1333/hotscribe/commit/0bdcc32dd0c42e70a6359b4daccb8674f423d5ea))
+
+
+### Bug Fixes
+
+* drop an unused variable and document --prebuilt ([4b3f105](https://github.com/coolguy1333/hotscribe/commit/4b3f105a700043d2c8cdd3117a7e0c82290d5f65))
+
 ## [1.5.2](https://github.com/coolguy1333/hotscribe/compare/v1.5.1...v1.5.2) (2026-12-15)
 
 
