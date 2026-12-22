@@ -7,11 +7,13 @@ import importlib.util
 import http.server
 import json
 import shutil
+import socket
 import os
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -668,6 +670,58 @@ class EndToEndTests(unittest.TestCase):
         log = read(os.path.join(tmp, "hotscribe", "log"))
         self.assertIn("stopped", log)
         self.assertNotIn("Hello", log)          # dictated text stays out of the log unless debugging
+
+    def stream(self, port, hold):
+        """Run hotscribe-stream on endless loud audio, let go of the key after `hold` seconds.
+        -> (seconds it took to exit, text typed, log)"""
+        tmp = tempfile.mkdtemp()
+        typed = os.path.join(tmp, "typed")
+        typer = os.path.join(tmp, "typer")
+        with open(typer, "w") as f:
+            f.write(f"#!{sys.executable}\nimport sys\nopen({typed!r}, 'a').write(sys.argv[-1])\n")
+        os.chmod(typer, 0o755)
+        audio = (f"{sys.executable} -c \"import sys, time\nwhile True:\n"
+                 f" sys.stdout.buffer.write((b'\\x00\\x10' * 20 + b'\\x00\\xf0' * 20) * 12)\n"
+                 f" sys.stdout.buffer.flush()\n time.sleep(0.03)\"")
+        p = subprocess.Popen([sys.executable, os.path.join(BIN, "hotscribe-stream")],
+                             env={**os.environ, "XDG_RUNTIME_DIR": tmp, "HOTSCRIBE_PORT": str(port),
+                                  "HOTSCRIBE_TYPE_CMD": typer, "HOTSCRIBE_TEST_AUDIO_CMD": audio})
+        self.addCleanup(p.kill)
+        log = os.path.join(tmp, "hotscribe", "log")
+        end = time.time() + 20
+        while "streaming" not in (read(log) if os.path.exists(log) else "") and time.time() < end:
+            time.sleep(0.01)
+        time.sleep(hold)
+        t0 = time.time()
+        p.terminate()
+        self.assertEqual(p.wait(20), 0)
+        return time.time() - t0, read(typed) if os.path.exists(typed) else "", read(log)
+
+    def test_a_tap_stops_at_once_and_types_nothing(self):
+        # The start of the next press must not be recorded (and typed) by the tap before it
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeWhisper)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        took, typed, log = self.stream(server.server_port, 0.05)
+        self.assertEqual(typed, "")
+        self.assertIn("tap (", log)
+        self.assertLess(took, 0.4)
+
+    def test_a_tap_does_not_wait_for_the_model_to_load(self):
+        with socket.socket() as s:               # a port nothing listens on: the server never gets ready
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        took, typed, log = self.stream(port, 0.05)
+        self.assertEqual(typed, "")
+        self.assertLess(took, 0.4)
+
+    def test_a_short_word_is_still_typed(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeWhisper)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        took, typed, log = self.stream(server.server_port, 0.6)
+        self.assertEqual(typed, "Hello world.")
+        self.assertNotIn("tap (", log)
 
 
 class ListensToTests(unittest.TestCase):
