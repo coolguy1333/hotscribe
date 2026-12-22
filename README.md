@@ -20,7 +20,7 @@ model is only loaded while you dictate.
 - **Optional tray icon and Settings window:** see at a glance whether you're dictating, click to start or stop, and
   change the settings without editing `config.env` ([Tray icon and Settings window](#tray-icon-and-settings-window)).
 
-Measured on one machine (RTX 5080, Ryzen 9 9950X3D, Vulkan, `large-v3-turbo` q5_0): ~860 MB VRAM, ~5% average GPU, ~17%
+Measured on a recent desktop GPU and CPU (Vulkan, `large-v3-turbo` q5_0): ~860 MB VRAM, ~5% average GPU, ~17%
 of one CPU core and ~420 MB RAM while dictating, nothing while idle apart from `ydotoold` (~2 MB). Your numbers will
 differ.
 
