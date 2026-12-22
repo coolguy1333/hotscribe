@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.6.1](https://github.com/coolguy1333/hotscribe/compare/v1.6.0...v1.6.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* a quick tap stops at once instead of recording the start of the next press ([5738dbf](https://github.com/coolguy1333/hotscribe/commit/5738dbf6f2201d9cb97ac79d93753b3d3d7dcb27))
+* a quick tap stops at once instead of recording the start of the next press ([f93c055](https://github.com/coolguy1333/hotscribe/commit/f93c0550dcf729bb24b6415e3482a578a3d68426))
+
 ## [1.6.0](https://github.com/coolguy1333/hotscribe/compare/v1.5.2...v1.6.0) (2026-12-21)
 
 
