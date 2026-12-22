@@ -30,6 +30,7 @@ CFG = load_config(os.environ)
 STEP, PAUSE, MAX_SEG, SPEECH_RMS = CFG["STEP"], CFG["PAUSE"], CFG["MAX_SEG"], CFG["SPEECH_RMS"]
 LONG = 12.0                 # phrase length after which any breath ends it
 TAIL = 0.6                  # longest wait for the last word after the key is released
+TAP = 0.3                   # a key let go this soon was a tap, too short for a word: nothing is transcribed
 SERVER = f"http://127.0.0.1:{CFG['PORT']}"
 RUN = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 LOG = os.path.join(RUN, "hotscribe", "log")
@@ -129,10 +130,10 @@ def check_server_owner(port=None, tables=TCP_TABLES):
     return bool(uids)
 
 
-def server_ready(timeout=20.0):
+def server_ready(timeout=20.0, give_up=lambda: False):
     # Audio is buffered meanwhile; a cold model load on a slow disk or CPU build can take seconds
     end = time.time() + timeout
-    while time.time() < end:
+    while time.time() < end and not give_up():
         try:
             if not check_server_owner():
                 time.sleep(0.02)
@@ -682,8 +683,19 @@ def main():
         return 1
     d = Dictation()
     stopping = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
-    signal.signal(signal.SIGINT, lambda *_: stopping.set())
+    began = time.time()
+    held = []                        # how long the key was down, once it is let go
+
+    def stop(*_):
+        if not held:
+            held.append(time.time() - began)
+        stopping.set()
+
+    def tapped():
+        return bool(held) and held[0] < TAP
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     log(f"streaming from {src}")
 
     stats = {"frames": 0, "loud": 0, "peak": 0.0, "lv": []}
@@ -708,8 +720,8 @@ def main():
         # After the recorder starts, so the first word isn't lost waiting on pactl
         muter = threading.Thread(target=keep_muting, args=(src, stop_muting), daemon=True)
         muter.start()
-    ready = server_ready()
-    if not ready:
+    ready = server_ready(give_up=tapped)
+    if not ready and not tapped():
         log("whisper-server not reachable (see `journalctl --user -u hotscribe-server`)", error=True)
 
     while not stopping.is_set():
@@ -728,6 +740,17 @@ def main():
         else:
             d.step()
 
+    if tapped():
+        # A tap (some setups use one as a signal, or it was a slip): stop at once. Waiting for a last
+        # word here would record the start of the next press and hold that press up until it is typed
+        rec.kill()
+        stop_muting.set()
+        if muter:
+            muter.join(12)
+        unmute_others()
+        log(f"tap ({held[0]:.2f}s): nothing transcribed")
+        log("stopped")
+        return 0
     # People let go of the key as they say the last word: keep listening until it
     # has trailed off (up to TAIL seconds) so it isn't cut off
     end = time.time() + TAIL
